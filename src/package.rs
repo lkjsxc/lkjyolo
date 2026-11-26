@@ -190,7 +190,7 @@ pub fn plugin_zip_options(
     );
     ensure!(
         read(".app.json")?["apps"]["connector"]["id"]
-            == "asdk_app_6abfcb784b68819186e299abbfd9a44a",
+            == "asdk_app_6af84bcaedbc8191bea474f12df182b1",
         "Unexpected app identity"
     );
     for name in ["mcp.json", ".mcp.json"] {

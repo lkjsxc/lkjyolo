@@ -17,7 +17,7 @@
     "shortDescription": "いつもの開発依頼を永続 Linux 環境で実行"
   },
   "name": "lkjyolo",
-  "version": "0.6.2",
+  "version": "0.6.4",
   "description": "Run commands with separate stdout/stderr and real exit status, and edit files in the user's remote persistent Linux workspace (lkjyolo) from a client that has no shell of its own. Not for agents already running inside that workspace, such as Codex.",
   "author": {
     "name": "lkjsxc",

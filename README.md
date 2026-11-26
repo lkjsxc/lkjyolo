@@ -63,7 +63,7 @@ ARM Linux は upstream と lkjyolo をソースビルドし、
 > `exec_command` の結果には、サービス操作・本番反映・破壊的 git・秘密情報ファイルらしいコマンドに対して非ブロックの `warnings` を付けます。
 > 旧形式（`request_id` 必須を前提とした説明、「実行環境が未指定なら既定で使う」という自動選択文言）との互換は維持しません。
 
-専用 URL は `https://coder.lkjsxc.com/lkjyolo/mcp`。プラグイン 0.6.2 の内部名・表示名は **lkjyolo**。
+専用 URL は `https://coder.lkjsxc.com/lkjyolo/mcp`。プラグイン 0.6.4 の内部名・表示名は **lkjyolo**。
 シェルを持たないクライアントからの「実装して」「バグを直して」「テストして」のような実行依頼を対象にします。
 ローカルのシェルやチェックアウトを持つエージェントは、それを優先して lkjyolo を使いません。
 説明だけの依頼では実行しません。ホスト側で接続・有効化が必要で、自動選択はモデルの判断です。
@@ -72,7 +72,7 @@ AI 向けのツール説明・スキル手順・選択用の説明は英語に�
 画面の説明と利用ガイドは日本語を維持し、スキルには日本語の依頼例も含めています。
 応答にはユーザーの言語を使います。
 
-ChatGPT 用の ZIP (`dist/lkjyolo-0.6.2.zip`) は `.app.json` で既存の **lkjyolo MCP** 接続を参照します。
+ChatGPT 用の ZIP (`dist/lkjyolo-0.6.4.zip`) は `.app.json` で既存の **lkjyolo MCP** 接続を参照します。
 `target/release/lkjyolo package-plugin` で作成し、ChatGPT の既存プラグインに新バージョンとしてアップロードします。
 ChatGPT ではリモート HTTPS の MCP 宣言も Desktop only の判定対象になるため、標準の ZIP から MCP 宣言を除外しています。
 ソースは `plugins/lkjyolo` です。MCP に直接接続するクライアント用の ZIP は `package-plugin --portable` で作成します。
