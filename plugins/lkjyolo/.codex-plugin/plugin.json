@@ -7,9 +7,9 @@
     ],
     "category": "Productivity",
     "defaultPrompt": [
-      "自宅 Coder の自分のワークスペース一覧と稼働状態を確認して。",
-      "指定したワークスペースでコードを修正し、テストまで実行して。",
-      "開発用ワークスペースを用意して、必要な環境をセットアップして。"
+      "接続中の開発環境とプロジェクトを確認して。",
+      "プロジェクトのコードを修正し、テストまで実行して。",
+      "接続中の開発環境に必要な依存関係をセットアップして。"
     ],
     "developerName": "lkjsxc",
     "displayName": "lkjyolo",
@@ -17,8 +17,8 @@
     "shortDescription": "いつもの開発依頼を永続 Linux 環境で実行"
   },
   "name": "lkjyolo",
-  "version": "0.6.4",
-  "description": "Run commands with separate stdout/stderr and real exit status, and edit files in the user's remote persistent Linux workspace (lkjyolo) from a client that has no shell of its own. Not for agents already running inside that workspace, such as Codex.",
+  "version": "0.6.5",
+  "description": "From a client without its own shell, run commands and edit files directly inside the connected persistent Linux workspace. For lkjsxc's hosted connection, this is the devmain Coder workspace, with projects under /home/coder/workspace.",
   "author": {
     "name": "lkjsxc",
     "email": "lkjsxc@gmail.com"

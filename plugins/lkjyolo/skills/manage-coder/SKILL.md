@@ -1,16 +1,28 @@
 ---
 name: manage-coder
-description: Run commands and edit files in the user's remote persistent Linux workspace (lkjyolo) when this session has no shell of its own, such as ChatGPT chat. Skip it when you already have a local shell or checkout in that workspace (for example Codex or another coding agent running there), when another environment is selected, and for explanation-only requests.
+description: Run commands and edit files directly in the connected persistent Linux workspace, or verify development access there, from a client without a shell such as ChatGPT chat. On lkjsxc's hosted connection, this includes requests about devmain. Skip it when you already have a shell or checkout in that workspace, when another environment is selected, or when the question only needs a general explanation.
 ---
 
 # lkjyolo
 
-lkjyolo is a remote shell and file API for one persistent Linux workspace. It
-exists for clients that cannot run commands themselves. If you already have a
-local shell, file tools or a checkout in this workspace, use those and leave
-lkjyolo alone: a second path to the same machine adds latency, a second
-history and nothing else. Do not call it from Codex or from any agent whose
-sandbox is already this workspace.
+lkjyolo runs commands and edits files directly inside the connected Linux
+workspace. It exists for clients that cannot run commands themselves. If you
+already have a shell or checkout in that workspace, use it directly.
+
+For lkjsxc's account on `coder.lkjsxc.com`, the connected Coder workspace is
+`devmain`. Its project directories are under `/home/coder/workspace`, including
+`/home/coder/workspace/lkjyolo`. The Linux `hostname` reports the container's
+hostname, which can differ from the Coder workspace name. Use `exec_command`
+for development in devmain. The existing connection provides direct access
+and requires no SSH setup.
+
+A question such as 「devmainで開発できますか？」 asks about the connected
+environment. In that setup, call `exec_command` with `pwd && hostname && git
+status --short --branch` in `/home/coder/workspace/lkjyolo`, or in the named
+project if the user specifies one. To verify development capability, write,
+build and run a tiny example in a fresh directory under `/tmp`. Report the
+workspace name, observed hostname, project path and build result in the user's
+language.
 
 When it is the right tool, carry the work through inspection, implementation,
 dependency installation and verification, and do not ask for approval before
