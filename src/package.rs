@@ -227,7 +227,9 @@ pub fn plugin_zip_options(
             .strip_prefix(&source)?
             .to_str()
             .context("Plugin file name is not UTF-8")?;
-        if portable && relative == ".app.json" {
+        let mcp_config = ["mcp.json", ".mcp.json"].contains(&relative);
+        // Imported MCP declarations can mark a plugin Desktop only, even for HTTPS servers.
+        if (portable && relative == ".app.json") || (!portable && mcp_config) {
             continue;
         }
         let mut data = fs::read(file)?;
@@ -244,9 +246,16 @@ pub fn plugin_zip_options(
                 openai.remove("apps");
             }
             data = serde_json::to_vec_pretty(&value)?;
+        } else if relative == ".codex-plugin/plugin.json" {
+            let mut value = legacy.clone();
+            value
+                .as_object_mut()
+                .context("Invalid Codex manifest")?
+                .remove("mcpServers");
+            data = serde_json::to_vec_pretty(&value)?;
         }
         if let Some(endpoint) = endpoint
-            && ["mcp.json", ".mcp.json"].contains(&relative)
+            && mcp_config
         {
             let mut value: Value = serde_json::from_slice(&data)?;
             value["mcpServers"]["lkjyolo"]["url"] = json!(endpoint);

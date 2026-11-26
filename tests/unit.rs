@@ -2,7 +2,7 @@ use lkjyolo::{
     cli::decode_json,
     engine::Engine,
     journal::{Journal, validate_id},
-    package::plugin_zip,
+    package::{plugin_zip, plugin_zip_options},
     runtime::{read_log, result_body},
     util::*,
 };
@@ -223,7 +223,7 @@ fn json_arguments_and_result_fallback() {
 }
 
 #[test]
-fn plugin_packaging_preserves_every_source_file_and_binding() {
+fn chatgpt_plugin_packaging_keeps_app_binding_without_mcp_declarations() {
     let tmp = tempdir().unwrap();
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/lkjyolo");
     let mut expected = BTreeMap::new();
@@ -241,7 +241,16 @@ fn plugin_packaging_preserves_every_source_file_and_binding() {
                 );
                 let path = entry.path();
                 let relative = path.strip_prefix(&source).unwrap().to_str().unwrap();
-                expected.insert(format!("lkjyolo/{relative}"), fs::read(&path).unwrap());
+                if ["mcp.json", ".mcp.json"].contains(&relative) {
+                    continue;
+                }
+                let mut contents = fs::read(&path).unwrap();
+                if relative == ".codex-plugin/plugin.json" {
+                    let mut manifest: Value = serde_json::from_slice(&contents).unwrap();
+                    manifest.as_object_mut().unwrap().remove("mcpServers");
+                    contents = serde_json::to_vec_pretty(&manifest).unwrap();
+                }
+                expected.insert(format!("lkjyolo/{relative}"), contents);
             }
         }
     }
@@ -272,6 +281,26 @@ fn plugin_packaging_preserves_every_source_file_and_binding() {
         std::io::copy(&mut file, &mut std::io::sink()).unwrap();
     }
     assert_eq!(names.len(), zip.len());
+}
+
+#[test]
+fn portable_plugin_packaging_keeps_direct_mcp_and_endpoint_override() {
+    let tmp = tempdir().unwrap();
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/lkjyolo");
+    let endpoint = "https://workspace.example/mcp";
+    let result = plugin_zip_options(&source, tmp.path(), true, Some(endpoint)).unwrap();
+    let file = fs::File::open(result["archive"].as_str().unwrap()).unwrap();
+    let mut zip = zip::ZipArchive::new(file).unwrap();
+    assert!(zip.by_name("lkjyolo/.app.json").is_err());
+    let mut read = |name| -> Value { serde_json::from_reader(zip.by_name(name).unwrap()).unwrap() };
+    let manifest = read("lkjyolo/plugin.json");
+    assert!(manifest["extensions"]["com.openai"].get("apps").is_none());
+    let legacy = read("lkjyolo/.codex-plugin/plugin.json");
+    assert!(legacy.get("apps").is_none());
+    assert_eq!(legacy["mcpServers"], "./.mcp.json");
+    for config in ["lkjyolo/mcp.json", "lkjyolo/.mcp.json"] {
+        assert_eq!(read(config)["mcpServers"]["lkjyolo"]["url"], endpoint);
+    }
 }
 
 #[test]
