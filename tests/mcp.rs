@@ -24,6 +24,7 @@ fn server(dir: &tempfile::TempDir) -> Arc<Server> {
         Server::new(Config {
             listen: "127.0.0.1:0".parse().unwrap(),
             public_origin: "http://localhost".into(),
+            permit_limit: 16,
             backend: BackendConfig::Local {
                 state: dir.path().join("state"),
                 token_file: token,

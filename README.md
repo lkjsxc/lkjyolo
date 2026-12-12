@@ -209,6 +209,14 @@ SQLiteがWAL読み取りのために使用する共有メモリ等の通常の�
 Coder backend は同じ OAuth resource の認証を上流 Coder で検証します。`upstream_ip` は DNS の接続先だけを置き換え、TLS の検証は維持します。
 独立したローカル検証には `backend=local` と所有者だけが読める `token_file` を使えます。認証なしの実行モードはありません。
 
+gateway の同時リクエスト上限は設定の `permit_limit`（既定16、1〜256）で指定できます。
+認証開始から blocking tool call の完了までを1枠とし、枠が満杯の場合は HTTP 429、JSON の
+`error.data.cause=global_permit_limit` と `Retry-After: 1`（再試行の目安であり、空き枠の保証ではない）を返します。
+gateway の stderr に拒否ごとに1行、上限と保持中の枠の認証済み ID（未認証の場合は null）、固定の tool 名または処理段階、経過時間を記録します。
+Bearer token・引数・コマンド・本文は記録しません。公開の `/lkjyolo/healthz` には集計値
+`global_permit_limit`、`global_permits_in_use`、`global_permit_refusals_total` のみを追加し、保持者情報は返しません。
+拒否カウンタは gateway プロセス単位で、再起動時にリセットされます。
+
 ## 配置と運用
 
 | パス | 内容 |

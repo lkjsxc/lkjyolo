@@ -19,17 +19,25 @@ use reqwest::blocking::Client;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     fs,
     io::Read,
     net::{IpAddr, SocketAddr},
     os::unix::fs::MetadataExt,
     path::PathBuf,
-    sync::Arc,
-    time::Duration,
+    sync::{Arc, Mutex, MutexGuard},
+    time::{Duration, Instant},
 };
-use tokio::sync::Semaphore;
 
 const MAX_BODY: usize = 2 * 1024 * 1024;
+// Bound the diagnostic line as well as the number of in-flight requests.
+const MAX_PERMIT_LIMIT: usize = 256;
+const REFUSAL_CAUSE: &str = "global_permit_limit";
+const RETRY_AFTER: &str = "1";
+
+fn default_permit_limit() -> usize {
+    16
+}
 #[derive(Debug)]
 struct RejectedCredential;
 impl std::fmt::Display for RejectedCredential {
@@ -42,6 +50,8 @@ impl std::error::Error for RejectedCredential {}
 pub struct Config {
     pub listen: SocketAddr,
     pub public_origin: String,
+    #[serde(default = "default_permit_limit")]
+    pub permit_limit: usize,
     #[serde(flatten)]
     pub backend: BackendConfig,
 }
@@ -88,11 +98,188 @@ pub struct Server {
     origin: String,
     authority: String,
     backend: Backend,
-    permits: Arc<Semaphore>,
+    admission: Arc<Admission>,
+}
+
+// Admission is always a non-waiting try, so one mutex makes slot allocation,
+// metadata and release a single consistent state transition. Never hold it
+// across authentication, body parsing, dispatch, logging or an await.
+struct Admission {
+    limit: usize,
+    state: Mutex<AdmissionState>,
+}
+
+#[derive(Default)]
+struct AdmissionState {
+    next_id: u64,
+    holders: BTreeMap<u64, Holder>,
+    refusals: u64,
+}
+
+struct Holder {
+    started: Instant,
+    identity: Option<String>,
+    tool: &'static str,
+}
+
+struct Permit {
+    admission: Arc<Admission>,
+    id: u64,
+}
+
+struct Refusal {
+    limit: usize,
+    holders: Vec<Value>,
+}
+
+impl Admission {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            state: Mutex::new(AdmissionState::default()),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, AdmissionState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn try_acquire(self: &Arc<Self>) -> std::result::Result<Permit, Refusal> {
+        let mut state = self.lock();
+        if state.holders.len() >= self.limit {
+            state.refusals = state.refusals.saturating_add(1);
+            let now = Instant::now();
+            let holders = state
+                .holders
+                .values()
+                .map(|holder| {
+                    json!({
+                        "identity": holder.identity,
+                        "tool": holder.tool,
+                        "age_ms": now.duration_since(holder.started).as_millis(),
+                    })
+                })
+                .collect();
+            return Err(Refusal {
+                limit: self.limit,
+                holders,
+            });
+        }
+        // Even an ID wrap must not replace a currently held slot.
+        let mut id = state.next_id;
+        while state.holders.contains_key(&id) {
+            id = id.wrapping_add(1);
+        }
+        state.next_id = id.wrapping_add(1);
+        state.holders.insert(
+            id,
+            Holder {
+                started: Instant::now(),
+                identity: None,
+                tool: "authentication",
+            },
+        );
+        Ok(Permit {
+            admission: self.clone(),
+            id,
+        })
+    }
+
+    fn health(&self) -> Value {
+        let state = self.lock();
+        json!({
+            "status": "ok",
+            "version": VERSION,
+            "global_permit_limit": self.limit,
+            "global_permits_in_use": state.holders.len(),
+            "global_permit_refusals_total": state.refusals,
+        })
+    }
+}
+
+impl Permit {
+    fn authenticated(&self, identity: &Identity) {
+        // Identity comes only from successful authentication. Use canonical
+        // Coder UUIDs; legacy non-UUID owner IDs are represented by a digest.
+        // Neither bearer strings nor request metadata are used as identity.
+        let label = if identity.id == "local" {
+            "local".into()
+        } else if let Ok(id) = uuid::Uuid::parse_str(&identity.id) {
+            id.to_string()
+        } else {
+            format!("legacy:{}", crate::util::sha256(identity.id.as_bytes()))
+        };
+        if let Some(holder) = self.admission.lock().holders.get_mut(&self.id) {
+            holder.identity = Some(label);
+            holder.tool = "request";
+        }
+    }
+
+    fn set_tool(&self, name: &str) {
+        // Never copy a client-supplied name into diagnostic state, even if a
+        // future MCP validator accepts additional names.
+        let label = match name {
+            "exec_command" => "exec_command",
+            "write_stdin" => "write_stdin",
+            "read_file" => "read_file",
+            "apply_patch" => "apply_patch",
+            "list_sessions" => "list_sessions",
+            "get_result" => "get_result",
+            _ => "request",
+        };
+        if let Some(holder) = self.admission.lock().holders.get_mut(&self.id) {
+            holder.tool = label;
+        }
+    }
+}
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        self.admission.lock().holders.remove(&self.id);
+    }
+}
+
+impl Refusal {
+    fn respond(self) -> Response {
+        // Emit exactly one structured line per refusal to the existing gateway
+        // stderr sink. Keep holder metadata in operator logs, not HTTP replies.
+        eprintln!(
+            "lkjyolo: gateway refusal {}",
+            json!({
+                "cause": REFUSAL_CAUSE,
+                "limit": self.limit,
+                "holders": self.holders,
+            })
+        );
+        let mut response = (
+            StatusCode::TOO_MANY_REQUESTS,
+            axum::Json(json!({
+                "jsonrpc": "2.0",
+                "id": null,
+                "error": {
+                    "code": -32029,
+                    "message": "Global permit limit reached",
+                    "data": {"cause": REFUSAL_CAUSE, "limit": self.limit},
+                }
+            })),
+        )
+            .into_response();
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, RETRY_AFTER.parse().unwrap());
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+        response
+    }
 }
 
 impl Server {
     pub fn new(config: Config) -> Result<Self> {
+        ensure!(
+            (1..=MAX_PERMIT_LIMIT).contains(&config.permit_limit),
+            "permit_limit must be 1..={MAX_PERMIT_LIMIT}"
+        );
         let url = reqwest::Url::parse(&config.public_origin)?;
         ensure!(
             url.username().is_empty()
@@ -174,7 +361,7 @@ impl Server {
             origin,
             authority,
             backend,
-            permits: Arc::new(Semaphore::new(16)),
+            admission: Arc::new(Admission::new(config.permit_limit)),
         })
     }
 
@@ -425,16 +612,21 @@ fn decode_upstream_response(response: reqwest::blocking::Response, id: &str) -> 
 pub fn router(server: Arc<Server>) -> Router {
     Router::new()
         .route("/lkjyolo/mcp", post(handle))
-        .route(
-            "/lkjyolo/healthz",
-            get(|| async { axum::Json(json!({"status":"ok","version":VERSION})) }),
-        )
+        .route("/lkjyolo/healthz", get(health))
         .route(
             "/.well-known/oauth-protected-resource/lkjyolo/mcp",
             get(metadata),
         )
         .with_state(server)
 }
+async fn health(State(server): State<Arc<Server>>) -> Response {
+    let mut response = axum::Json(server.admission.health()).into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+    response
+}
+
 async fn metadata(State(server): State<Arc<Server>>) -> Response {
     match server.backend {
         Backend::Coder {..} => axum::Json(json!({"resource":server.origin,"authorization_servers":[server.origin],"bearer_methods_supported":["header"]})).into_response(),
@@ -531,13 +723,17 @@ async fn handle(State(server): State<Arc<Server>>, request: Request) -> Response
     else {
         return unauthorized(&server);
     };
-    let Ok(permit) = server.permits.clone().try_acquire_owned() else {
-        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    let permit = match server.admission.try_acquire() {
+        Ok(permit) => permit,
+        Err(refusal) => return refusal.respond(),
     };
     let auth_server = server.clone();
     let auth_token = bearer.clone();
     let auth = tokio::task::spawn_blocking(move || {
         let result = auth_server.authorized(&auth_token);
+        if let Ok(Some(identity)) = &result {
+            permit.authenticated(identity);
+        }
         (permit, result)
     })
     .await;
@@ -664,6 +860,7 @@ async fn handle(State(server): State<Arc<Server>>, request: Request) -> Response
             if let Err(e) = mcp::validate(&name, &args) {
                 return error(StatusCode::OK, id, -32602, &e.to_string());
             }
+            permit.set_tool(&name);
             // Assign the ID here, before forwarding, so a transport failure
             // can still name the ID the client must recover with.
             let mut assigned = None;
@@ -736,6 +933,226 @@ mod tests {
     use super::*;
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
+
+    const TEST_BEARER: &str = "synthetic-refusal-bearer-not-for-logs";
+    const TEST_COMMAND: &str = "synthetic-command-not-for-logs";
+    const TEST_ID: &str = "10000000-0000-0000-0000-000000000001";
+    const TEST_LEGACY: &str = "synthetic-legacy-identity-not-for-logs";
+
+    fn local_config(dir: &tempfile::TempDir, limit: Option<usize>) -> Config {
+        use std::os::unix::fs::PermissionsExt;
+        let token = dir.path().join("token");
+        fs::write(&token, TEST_BEARER).unwrap();
+        fs::set_permissions(&token, fs::Permissions::from_mode(0o600)).unwrap();
+        let mut config = json!({
+            "listen": "127.0.0.1:0",
+            "public_origin": "http://localhost",
+            "backend": "local",
+            "state": dir.path().join("state"),
+            "token_file": token,
+        });
+        if let Some(limit) = limit {
+            config["permit_limit"] = json!(limit);
+        }
+        serde_json::from_value(config).unwrap()
+    }
+
+    fn test_request(token: &str, method: &str, params: Value) -> Request {
+        Request::builder()
+            .method("POST")
+            .uri("/lkjyolo/mcp")
+            .header("host", "localhost")
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .body(axum::body::Body::from(
+                json!({"jsonrpc":"2.0","id":"synthetic-request-id","method":method,"params":params})
+                    .to_string(),
+            ))
+            .unwrap()
+    }
+
+    async fn response_json(response: Response) -> Value {
+        serde_json::from_slice(&to_bytes(response.into_body(), MAX_BODY).await.unwrap()).unwrap()
+    }
+
+    async fn test_health(app: &Router) -> Value {
+        use tower::ServiceExt;
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/lkjyolo/healthz")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        response_json(response).await
+    }
+
+    #[test]
+    fn permit_limit_defaults_and_rejects_invalid_values() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            Server::new(local_config(&dir, None))
+                .unwrap()
+                .admission
+                .limit,
+            16
+        );
+        for limit in [0, MAX_PERMIT_LIMIT + 1] {
+            assert!(Server::new(local_config(&dir, Some(limit))).is_err());
+        }
+        let server = Server::new(local_config(&dir, Some(3))).unwrap();
+        let permit = server.admission.try_acquire().ok().unwrap();
+        permit.authenticated(&Identity {
+            id: TEST_LEGACY.into(),
+        });
+        permit.set_tool(TEST_COMMAND);
+        let state = server.admission.lock();
+        let holder = state.holders.values().next().unwrap();
+        assert_eq!(
+            holder.identity.as_deref(),
+            Some(format!("legacy:{}", crate::util::sha256(TEST_LEGACY.as_bytes())).as_str())
+        );
+        assert_eq!(holder.tool, "request");
+    }
+
+    #[test]
+    fn permit_refusals_are_attributable() {
+        use tower::ServiceExt;
+        // Capture real stderr from the actual handler instead of testing a
+        // separately formatted imitation of the operator log.
+        const CHILD: &str = "LKJYOLO_TEST_PERMIT_REFUSAL_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "gateway::tests::permit_refusals_are_attributable",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "child test failed: {}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            let log = String::from_utf8(output.stderr).unwrap();
+            let lines: Vec<_> = log.lines().collect();
+            assert_eq!(lines.len(), 2, "one line per refusal");
+            for secret in [
+                TEST_BEARER,
+                TEST_COMMAND,
+                "synthetic-request-id",
+                "synthetic-invalid-bearer",
+                TEST_LEGACY,
+            ] {
+                assert!(
+                    !log.contains(secret),
+                    "secret material appeared in refusal log"
+                );
+            }
+            for line in lines {
+                let record: Value =
+                    serde_json::from_str(line.strip_prefix("lkjyolo: gateway refusal ").unwrap())
+                        .unwrap();
+                assert_eq!(record.as_object().unwrap().len(), 3);
+                assert_eq!(record["cause"], REFUSAL_CAUSE);
+                assert_eq!(record["limit"], 2);
+                let holders = record["holders"].as_array().unwrap();
+                assert_eq!(holders.len(), 2);
+                assert_eq!(holders[0]["identity"], TEST_ID);
+                assert_eq!(holders[0]["tool"], "exec_command");
+                assert!(holders[1]["identity"].is_null());
+                assert_eq!(holders[1]["tool"], "authentication");
+                for holder in holders {
+                    assert_eq!(holder.as_object().unwrap().len(), 3);
+                    assert!(holder["age_ms"].as_u64().is_some());
+                }
+            }
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let server = Arc::new(Server::new(local_config(&dir, Some(2))).unwrap());
+        let app = router(server.clone());
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let active = server.admission.try_acquire().ok().unwrap();
+            active.authenticated(&Identity { id: TEST_ID.into() });
+            active.set_tool("exec_command");
+            let pending = server.admission.try_acquire().ok().unwrap();
+            // A blocking task owns the slot even if its async observer goes away.
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+            let task = tokio::task::spawn_blocking(move || {
+                let permit = active;
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                drop(permit);
+                done_tx.send(()).unwrap();
+            });
+            entered_rx.await.unwrap();
+            task.abort();
+            drop(task);
+            let before = test_health(&app).await;
+            assert_eq!(before["global_permit_limit"], 2);
+            assert_eq!(before["global_permits_in_use"], 2);
+            assert_eq!(before["global_permit_refusals_total"], 0);
+            assert_eq!(before.as_object().unwrap().len(), 5);
+            for count in 1..=2 {
+                let response = app
+                    .clone()
+                    .oneshot(test_request(
+                        TEST_BEARER,
+                        "tools/call",
+                        json!({"name":"exec_command","arguments":{"cmd":TEST_COMMAND}}),
+                    ))
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+                assert_eq!(response.headers()[header::RETRY_AFTER], "1");
+                assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+                assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+                let body = response_json(response).await;
+                assert_eq!(
+                    body["error"]["data"],
+                    json!({"cause":REFUSAL_CAUSE,"limit":2})
+                );
+                assert!(body["id"].is_null());
+                assert!(!body.to_string().contains(TEST_ID));
+                let health = test_health(&app).await;
+                assert_eq!(health["global_permit_refusals_total"], count);
+                assert_eq!(health["global_permits_in_use"], 2);
+                assert!(!health.to_string().contains(TEST_ID));
+            }
+
+            release_tx.send(()).unwrap();
+            done_rx.await.unwrap();
+            assert_eq!(test_health(&app).await["global_permits_in_use"], 1);
+            drop(pending);
+            for (token, status) in [
+                (TEST_BEARER, StatusCode::OK),
+                ("synthetic-invalid-bearer", StatusCode::UNAUTHORIZED),
+            ] {
+                let response = app
+                    .clone()
+                    .oneshot(test_request(token, "ping", json!({})))
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), status);
+                assert_eq!(test_health(&app).await["global_permits_in_use"], 0);
+            }
+            let health = test_health(&app).await;
+            assert_eq!(health["global_permit_refusals_total"], 2);
+        });
+    }
 
     #[test]
     fn coder_bridge_checks_owner_and_keeps_bearer_out_of_workspace_command() {
@@ -838,7 +1255,7 @@ mod tests {
         let server = Server {
             origin: "https://coder.example.com".into(),
             authority: "coder.example.com".into(),
-            permits: Arc::new(Semaphore::new(1)),
+            admission: Arc::new(Admission::new(1)),
             backend: Backend::Coder {
                 client: Client::builder()
                     .no_proxy()
@@ -977,7 +1394,7 @@ mod tests {
         let server = Server {
             origin: "https://coder.example.com".into(),
             authority: "coder.example.com".into(),
-            permits: Arc::new(Semaphore::new(16)),
+            admission: Arc::new(Admission::new(default_permit_limit())),
             backend: Backend::Coder {
                 client: Client::builder()
                     .no_proxy()
