@@ -18,37 +18,67 @@ fn seek(file: &mut File, pos: u64) -> Result<()> {
     Ok(())
 }
 
-fn offset(mut index: File, oid: &str) -> Result<Option<u64>> {
-    if bytes::<8>(&mut index)? != *b"\xfftOc\0\0\0\x02" {
-        return Err(Unavailable);
+const IDS: u64 = 8 + 256 * 4;
+
+pub(super) struct Index {
+    file: File,
+    count: u64,
+    large_offsets: u64,
+}
+
+impl Index {
+    fn open(mut file: File, width: u64) -> Result<Self> {
+        if bytes::<8>(&mut file)? != *b"\xfftOc\0\0\0\x02" {
+            return Err(Unavailable);
+        }
+        seek(&mut file, IDS - 4)?;
+        let count = u32::from_be_bytes(bytes(&mut file)?) as u64;
+        // Exclude the pack and index digests from the 64-bit offset table.
+        let fixed = IDS + count * (width + 8) + 2 * width;
+        let len = file.metadata().map_err(|_| Unavailable)?.len();
+        let extra = len.checked_sub(fixed).ok_or(Unavailable)?;
+        if extra % 8 != 0 || extra / 8 > count {
+            return Err(Unavailable);
+        }
+        Ok(Self {
+            file,
+            count,
+            large_offsets: extra / 8,
+        })
     }
-    let width = (oid.len() / 2) as u64;
-    seek(&mut index, 8 + 255 * 4)?;
-    let count = u32::from_be_bytes(bytes(&mut index)?) as u64;
-    let start = 8 + 256 * 4;
-    let offsets = start + count * (width + 4);
-    let (mut lo, mut hi) = (0, count);
-    let mut buf = [0; 32];
-    while lo < hi {
-        let mid = (lo + hi) / 2;
-        seek(&mut index, start + mid * width)?;
-        let id = &mut buf[..width as usize];
-        index.read_exact(id).map_err(|_| Unavailable)?;
-        match hex(id).as_str().cmp(oid) {
-            std::cmp::Ordering::Less => lo = mid + 1,
-            std::cmp::Ordering::Greater => hi = mid,
-            std::cmp::Ordering::Equal => {
-                seek(&mut index, offsets + 4 * mid)?;
-                let pos = u32::from_be_bytes(bytes(&mut index)?) as u64;
-                if pos < 1 << 31 {
-                    return Ok(Some(pos));
+
+    fn offset(&mut self, oid: &str) -> Result<Option<u64>> {
+        let width = (oid.len() / 2) as u64;
+        let count = self.count;
+        let index = &mut self.file;
+        let offsets = IDS + count * (width + 4);
+        let (mut lo, mut hi) = (0, count);
+        let mut buf = [0; 32];
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            seek(index, IDS + mid * width)?;
+            let id = &mut buf[..width as usize];
+            index.read_exact(id).map_err(|_| Unavailable)?;
+            match hex(id).as_str().cmp(oid) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => {
+                    seek(index, offsets + 4 * mid)?;
+                    let pos = u32::from_be_bytes(bytes(index)?) as u64;
+                    if pos < 1 << 31 {
+                        return Ok(Some(pos));
+                    }
+                    let slot = pos - (1 << 31);
+                    if slot >= self.large_offsets {
+                        return Err(Unavailable);
+                    }
+                    seek(index, offsets + 4 * count + 8 * slot)?;
+                    return Ok(Some(u64::from_be_bytes(bytes(index)?)));
                 }
-                seek(&mut index, offsets + 4 * count + 8 * (pos - (1 << 31)))?;
-                return Ok(Some(u64::from_be_bytes(bytes(&mut index)?)));
             }
         }
+        Ok(None)
     }
-    Ok(None)
 }
 
 // Git size varints use seven bits per continuation byte. Pack entry headers
@@ -68,24 +98,73 @@ fn size(input: &mut impl Read, mut first: u8, bits: u32) -> Result<usize> {
 }
 
 impl Store {
-    pub(super) fn packed(&mut self, oid: &str, limit: usize, depth: u8) -> Result<Object> {
-        for pack in &self.packs {
-            if pack.len() != oid.len() {
-                continue;
-            }
-            let stem = format!("objects/pack/pack-{pack}");
-            if let Some(pos) = offset(self.file(&format!("{stem}.idx"))?, oid)? {
-                let mut file = self.file(&format!("{stem}.pack"))?;
-                if !matches!(
-                    &bytes::<8>(&mut file)?,
-                    b"PACK\0\0\0\x02" | b"PACK\0\0\0\x03"
-                ) {
-                    return Err(Unavailable);
+    pub(super) fn list_packs(&mut self) -> Result<()> {
+        let mut previous: std::collections::BTreeMap<_, _> = self.packs.drain(..).collect();
+        let mut packs = Vec::new();
+        if let Some(dir) = self.open_path("objects/pack", OFlags::DIRECTORY)? {
+            for entry in rustix::fs::Dir::new(dir).map_err(|_| Unavailable)? {
+                self.tick()?;
+                let entry = entry.map_err(|_| Unavailable)?;
+                let Some(id) = entry
+                    .file_name()
+                    .to_str()
+                    .ok()
+                    .and_then(|n| n.strip_prefix("pack-"))
+                    .and_then(|s| s.strip_suffix(".idx"))
+                    .filter(|id| valid_oid(id))
+                else {
+                    continue;
+                };
+                if packs.len() == 256 {
+                    return Err(Limit);
                 }
-                return self.entry(&mut file, pos, oid.len() / 2, limit, depth);
+                packs.push((id.to_owned(), previous.remove(id).flatten()));
             }
         }
-        Err(Missing)
+        self.packs = packs;
+        Ok(())
+    }
+
+    fn find_pack(&mut self, oid: &str) -> Result<Option<(File, u64)>> {
+        // Keep descriptors, not whole indexes. A refresh retains surviving
+        // descriptors by immutable pack name and drops obsolete ones.
+        for i in 0..self.packs.len() {
+            if self.packs[i].0.len() != oid.len() {
+                continue;
+            }
+            self.tick()?;
+            if self.packs[i].1.is_none() {
+                self.packs[i].1 = self
+                    .file(&format!("objects/pack/pack-{}.idx", self.packs[i].0))?
+                    .map(|file| Index::open(file, (oid.len() / 2) as u64))
+                    .transpose()?;
+            }
+            let (id, Some(index)) = &mut self.packs[i] else {
+                return Ok(None);
+            };
+            if let Some(pos) = index.offset(oid)? {
+                let path = format!("objects/pack/pack-{id}.pack");
+                return Ok(self.file(&path)?.map(|f| (f, pos)));
+            }
+        }
+        Ok(None)
+    }
+
+    pub(super) fn packed(&mut self, oid: &str, limit: usize, depth: u8) -> Result<Object> {
+        let mut found = self.find_pack(oid)?;
+        if found.is_none() && !self.refreshed {
+            self.refreshed = true;
+            self.list_packs()?;
+            found = self.find_pack(oid)?;
+        }
+        let (mut file, pos) = found.ok_or(Unavailable)?;
+        if !matches!(
+            &bytes::<8>(&mut file)?,
+            b"PACK\0\0\0\x02" | b"PACK\0\0\0\x03"
+        ) {
+            return Err(Unavailable);
+        }
+        self.entry(&mut file, pos, oid.len() / 2, limit, depth)
     }
 
     fn entry(
@@ -99,6 +178,7 @@ impl Store {
         if depth > 64 {
             return Err(Limit);
         }
+        self.tick()?;
         if pos < 12 {
             return Err(Unavailable);
         }

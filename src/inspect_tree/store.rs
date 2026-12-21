@@ -1,7 +1,11 @@
 //! Read only the operator's Git directory. No repository discovery, Git
 //! configuration, replace refs, alternates, filters or working tree access.
+mod dirs;
 mod pack;
+#[cfg(test)]
+mod tests;
 use super::{Error::*, MAX_BLOB, Result, valid_oid};
+use dirs::{Dirs, child, regular, text};
 use flate2::bufread::ZlibDecoder;
 use ring::digest;
 use rustix::fs::{Mode, OFlags, openat};
@@ -11,29 +15,17 @@ use std::{
     io::{BufReader, Read},
     os::unix::fs::MetadataExt,
     path::Path,
+    time::{Duration, Instant},
 };
 
 pub(super) struct Store {
-    dir: File,
-    packs: Vec<String>,
+    dirs: Dirs,
+    packs: Vec<(String, Option<pack::Index>)>,
+    refreshed: bool,
+    packed_refs: String,
     budget: usize,
-}
-
-const READ: OFlags = OFlags::RDONLY
-    .union(OFlags::NOFOLLOW)
-    .union(OFlags::NONBLOCK)
-    .union(OFlags::CLOEXEC);
-
-fn child(dir: &File, name: &str, flags: OFlags) -> Result<File> {
-    openat(dir, name, READ | flags, Mode::empty())
-        .map(File::from)
-        .map_err(|e| {
-            if e == rustix::io::Errno::NOENT {
-                Missing
-            } else {
-                Unavailable
-            }
-        })
+    lookups: usize,
+    deadline: Instant,
 }
 
 pub(super) fn hex(bytes: &[u8]) -> String {
@@ -51,97 +43,93 @@ struct Object {
 }
 
 impl Store {
-    pub fn open(root: &Path) -> Result<Self> {
-        let root = File::open(root).map_err(|_| Unavailable)?;
-        let dir = match child(&root, ".git", OFlags::DIRECTORY) {
-            Err(Missing) => root, // Explicit bare repository
-            other => other?,
+    pub fn open(root: &Path, common: Option<&Path>) -> Result<Self> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut store = Self {
+            dirs: Dirs::open(root, common)?,
+            packs: Default::default(),
+            refreshed: false,
+            packed_refs: String::new(),
+            budget: 256 << 20,
+            lookups: 65536,
+            deadline,
         };
-        let objects = child(&dir, "objects", OFlags::DIRECTORY)?;
-        let mut packs = Vec::new();
-        if let Ok(pack) = child(&objects, "pack", OFlags::DIRECTORY) {
-            for entry in rustix::fs::Dir::new(pack).map_err(|_| Unavailable)? {
-                let entry = entry.map_err(|_| Unavailable)?;
-                let Some(id) = entry
-                    .file_name()
-                    .to_str()
-                    .ok()
-                    .and_then(|n| n.strip_prefix("pack-"))
-                    .and_then(|s| s.strip_suffix(".idx"))
-                else {
-                    continue;
-                };
-                if valid_oid(id) {
-                    if packs.len() == 256 {
-                        return Err(Limit);
-                    }
-                    packs.push(id.to_owned());
+        for path in ["objects/info/alternates", "objects/info/http-alternates"] {
+            if store.open_path(path, OFlags::empty())?.is_some() {
+                return Err(Unavailable);
+            }
+        }
+        if let Some(dir) = store.open_path("refs/replace", OFlags::DIRECTORY)? {
+            for entry in rustix::fs::Dir::new(dir).map_err(|_| Unavailable)? {
+                if !matches!(
+                    entry.map_err(|_| Unavailable)?.file_name().to_bytes(),
+                    b"." | b".."
+                ) {
+                    return Err(Unavailable);
                 }
             }
         }
-        Ok(Self {
-            dir,
-            packs,
-            budget: 256 * 1024 * 1024,
-        })
+        if let Some(file) = store.file("packed-refs")? {
+            store.packed_refs = text(file, MAX_BLOB)?;
+            if store
+                .packed_refs
+                .lines()
+                .any(|l| l.contains(" refs/replace/"))
+            {
+                return Err(Unavailable);
+            }
+        }
+        store.list_packs()?;
+        store.check_time()?;
+        Ok(store)
     }
 
-    pub fn identity(&self) -> Result<(u64, u64)> {
-        let meta = self.dir.metadata().map_err(|_| Unavailable)?;
-        Ok((meta.dev(), meta.ino()))
+    pub fn identity(&self) -> [(u64, u64); 3] {
+        self.dirs.identity
     }
 
-    fn file(&self, path: &str) -> Result<File> {
-        let mut dir = &self.dir;
+    fn open_path(&self, path: &str, flags: OFlags) -> Result<Option<File>> {
+        let mut dir = &self.dirs.common;
         let mut opened;
         let mut parts = path.split('/').peekable();
         while let Some(name) = parts.next() {
-            if matches!(name, "" | "." | "..") {
-                return Err(Unavailable);
-            }
             if parts.peek().is_none() {
-                let file = child(dir, name, OFlags::empty())?;
-                return if file.metadata().map_err(|_| Unavailable)?.is_file() {
-                    Ok(file)
-                } else {
-                    Err(Unavailable)
-                };
+                return child(dir, name, flags);
             }
-            opened = child(dir, name, OFlags::DIRECTORY)?;
+            let Some(next) = child(dir, name, OFlags::DIRECTORY)? else {
+                return Ok(None);
+            };
+            opened = next;
             dir = &opened;
         }
         Err(Unavailable)
     }
 
-    fn text(&self, path: &str, limit: usize) -> Result<String> {
-        let mut text = String::new();
-        self.file(path)?
-            .take(limit as u64 + 1)
-            .read_to_string(&mut text)
-            .map_err(|_| Unavailable)?;
-        if text.len() > limit {
-            return Err(Limit);
-        }
-        Ok(text)
+    fn file(&self, path: &str) -> Result<Option<File>> {
+        self.open_path(path, OFlags::empty())?
+            .map(regular)
+            .transpose()
     }
 
-    // Resolve once. Only a regular local branch or detached HEAD is permitted.
+    // Resolve once. HEAD is private to a worktree, local branches are shared.
     fn head(&self) -> Result<String> {
-        let head = self.text("HEAD", 1024)?;
+        let head = text(
+            child(&self.dirs.git, "HEAD", OFlags::empty())?.ok_or(Unavailable)?,
+            1024,
+        )?;
         let head = head.trim_end();
         let oid = if let Some(name) = head.strip_prefix("ref: refs/heads/") {
             let name = format!("refs/heads/{name}");
-            match self.text(&name, 128) {
-                Ok(text) => text.trim_end().to_owned(),
-                Err(Missing) => self
-                    .text("packed-refs", MAX_BLOB)?
+            match self.file(&name)? {
+                Some(file) => text(file, 128)?.trim_end().to_owned(),
+                None => self
+                    .packed_refs
                     .lines()
                     .find_map(|line| {
                         let (oid, r) = line.split_once(' ')?;
                         (r == name).then(|| oid.to_owned())
                     })
-                    .ok_or(Missing)?,
-                Err(e) => return Err(e),
+                    .ok_or(Unavailable)?,
             }
         } else {
             head.to_owned()
@@ -152,7 +140,21 @@ impl Store {
         Ok(oid)
     }
 
+    fn check_time(&self) -> Result<()> {
+        if Instant::now() >= self.deadline {
+            return Err(Limit);
+        }
+        Ok(())
+    }
+
+    fn tick(&mut self) -> Result<()> {
+        self.check_time()?;
+        self.lookups = self.lookups.checked_sub(1).ok_or(Limit)?;
+        Ok(())
+    }
+
     pub fn resolve(&mut self, revision: &str) -> Result<(String, String)> {
+        self.check_time()?;
         let head = self.head()?;
         if revision != "HEAD" && (!valid_oid(revision) || revision.len() != head.len()) {
             return Err(Invalid);
@@ -160,6 +162,7 @@ impl Store {
         let mut queue = std::collections::VecDeque::from([head]);
         let mut seen = HashSet::new();
         while let Some(oid) = queue.pop_front() {
+            self.tick()?;
             if !seen.insert(oid.clone()) {
                 continue;
             }
@@ -201,6 +204,7 @@ impl Store {
             }
             parents.push(parse(parent)?);
         }
+        self.check_time()?;
         Ok((tree, parents))
     }
 
@@ -212,6 +216,7 @@ impl Store {
             let mut rest = data.as_slice();
             loop {
                 if rest.is_empty() {
+                    self.check_time()?;
                     return Err(Missing);
                 }
                 let end = rest.iter().position(|b| *b == 0).ok_or(Unavailable)?;
@@ -231,6 +236,7 @@ impl Store {
                 rest = tail;
             }
         }
+        self.check_time()?;
         Ok(oid)
     }
 
@@ -250,8 +256,9 @@ impl Store {
         if depth > 64 {
             return Err(Limit);
         }
-        let object = match self.file(&format!("objects/{}/{}", &oid[..2], &oid[2..])) {
-            Ok(file) => {
+        self.tick()?;
+        let object = match self.file(&format!("objects/{}/{}", &oid[..2], &oid[2..]))? {
+            Some(file) => {
                 let mut input = ZlibDecoder::new(BufReader::new(file.take(2 * MAX_BLOB as u64)));
                 let mut header = [0; 32];
                 let n = read_header(&mut input, &mut header)?;
@@ -269,8 +276,7 @@ impl Store {
                 let bytes = self.inflate(&mut input, size, limit)?;
                 Object { kind, bytes }
             }
-            Err(Missing) => self.packed(oid, limit, depth)?,
-            Err(e) => return Err(e),
+            None => self.packed(oid, limit, depth)?,
         };
         let algorithm = if oid.len() == 40 {
             &digest::SHA1_FOR_LEGACY_USE_ONLY
@@ -283,10 +289,12 @@ impl Store {
         if hex(hash.finish().as_ref()) != oid {
             return Err(Unavailable);
         }
+        self.check_time()?;
         Ok(object)
     }
 
     fn charge(&mut self, size: usize, limit: usize) -> Result<()> {
+        self.check_time()?;
         if size > limit {
             return Err(Limit);
         }

@@ -46,6 +46,9 @@ pub enum Action {
         workspace: String,
         #[arg(long, required = true, value_name = "NAME=/absolute/path")]
         repo: Vec<String>,
+        /// Exact shared Git directory granted to a linked worktree.
+        #[arg(long, value_name = "NAME=/absolute/path")]
+        common_dir: Vec<String>,
     },
     /// Serve the six-tool authenticated Streamable HTTP MCP
     Serve {
@@ -197,9 +200,10 @@ pub fn dispatch(cli: Cli) -> Result<Option<Value>> {
         owner,
         workspace,
         repo,
+        common_dir,
     } = &cli.action
     {
-        crate::inspect_tree::serve(owner, workspace, repo)?;
+        crate::inspect_tree::serve(owner, workspace, repo, common_dir)?;
         return Ok(None);
     }
     let state = absolute(&cli.state.unwrap_or(home()?.join(".local/state/lkjyolo")))?;

@@ -140,7 +140,7 @@ struct Snapshot {
     owner: String,
     workspace: String,
     repo: String,
-    directory: (u64, u64),
+    directory: [(u64, u64); 3],
     commit: String,
     tree: String,
     files: Vec<Entry>,
@@ -155,6 +155,8 @@ pub struct Access<'a> {
     pub owner_id: &'a str,
     pub workspace_id: &'a str,
     pub repos: &'a BTreeMap<String, PathBuf>,
+    /// Optional exact Git common directory for each linked repository alias.
+    pub common_dirs: &'a BTreeMap<String, PathBuf>,
 }
 
 impl Access<'_> {
@@ -164,13 +166,7 @@ impl Access<'_> {
             .get(name)
             .filter(|p| p.is_absolute())
             .ok_or(Unavailable)?;
-        Store::open(path).map_err(|e| {
-            if matches!(e, Limit) {
-                Limit
-            } else {
-                Unavailable
-            }
-        })
+        Store::open(path, self.common_dirs.get(name).map(PathBuf::as_path))
     }
 }
 
@@ -178,7 +174,7 @@ impl Access<'_> {
 struct Cache(VecDeque<Arc<Snapshot>>);
 
 impl Cache {
-    fn insert(&mut self, s: Arc<Snapshot>) {
+    fn insert(&mut self, s: Arc<Snapshot>) -> Result<()> {
         self.0.retain(|v| v.created.elapsed() < TTL);
         let mut bytes = s.charge;
         let mut owner_bytes = s.charge;
@@ -190,17 +186,23 @@ impl Cache {
                 count += 1;
             }
         }
-        while count > 16 || owner_bytes > OWNER {
-            let i = self.0.iter().position(|v| v.owner == s.owner).unwrap();
-            let old = self.0.remove(i).unwrap();
-            owner_bytes -= old.charge;
-            bytes -= old.charge;
-            count -= 1;
+        // Check admission before evicting anything. Only this owner may
+        // surrender capacity, even when another owner's entry is older.
+        if s.charge > OWNER || bytes - owner_bytes + s.charge > GLOBAL {
+            return Err(Limit);
         }
-        while bytes > GLOBAL {
-            bytes -= self.0.pop_front().unwrap().charge;
-        }
+        self.0.retain(|v| {
+            if v.owner == s.owner && (count > 16 || owner_bytes > OWNER || bytes > GLOBAL) {
+                owner_bytes -= v.charge;
+                bytes -= v.charge;
+                count -= 1;
+                false
+            } else {
+                true
+            }
+        });
         self.0.push_back(s);
+        Ok(())
     }
 }
 
@@ -286,7 +288,7 @@ impl Inspector {
                     let i = s
                         .files
                         .binary_search_by(|f| f.path.cmp(&r.path))
-                        .map_err(|_| Missing)?;
+                        .map_err(|_| Invalid)?;
                     let file = &s.files[i];
                     if tree != s.tree || r.oid != file.oid {
                         if !changed.contains(&r.path) {
@@ -375,7 +377,7 @@ impl Inspector {
             owner: access.owner_id.into(),
             workspace: access.workspace_id.into(),
             repo,
-            directory: store.identity()?,
+            directory: store.identity(),
             commit,
             tree,
             files,
@@ -386,7 +388,7 @@ impl Inspector {
         });
         let response = json!({"status":"done","request_id":id,"snapshot":s.handle,"tree":s.tree,"commit":s.commit,
             "ttl_seconds":TTL.as_secs(),"files":s.files});
-        self.cache.lock().map_err(|_| Unavailable)?.insert(s);
+        self.cache.lock().map_err(|_| Unavailable)?.insert(s)?;
         Ok(response)
     }
 
@@ -405,7 +407,7 @@ impl Inspector {
             .cloned()
             .ok_or(Unavailable)?;
         let store = access.open(&s.repo)?;
-        if store.identity()? != s.directory {
+        if store.identity() != s.directory {
             return Err(Unavailable);
         }
         if s.created.elapsed() >= TTL {
@@ -458,22 +460,26 @@ impl Inspector {
         if store.commit(&s.commit)?.0 != s.tree {
             return Err(Unavailable);
         }
-        let mut items = Vec::new();
-        let mut blobs = BTreeMap::new();
-        for &Span(i, start, end) in plan {
-            let file = &s.files[i];
-            if let std::collections::btree_map::Entry::Vacant(slot) = blobs.entry(i) {
-                if store.lookup(&s.tree, &file.path)? != file.oid {
-                    return Err(Unavailable);
-                }
-                let bytes = store.blob(&file.oid, file.size)?;
-                if bytes.len() != file.size || sha256(&bytes) != file.sha256 {
-                    return Err(Unavailable);
-                }
-                slot.insert(bytes);
+        // Gather all slices for one blob before loading the next. Preserve
+        // caller order, including interleaved and repeated ranges.
+        let mut items = vec![Value::Null; plan.len()];
+        for (i, file) in s.files.iter().enumerate() {
+            if !plan.iter().any(|span| span.0 == i) {
+                continue;
             }
-            items.push(json!({"path":file.path,"oid":file.oid,"offset":start,"end_offset":end,"size":file.size,
-                "base64":STANDARD.encode(&blobs[&i][start..end]),"eof":end==file.size}));
+            if store.lookup(&s.tree, &file.path)? != file.oid {
+                return Err(Unavailable);
+            }
+            let bytes = store.blob(&file.oid, file.size)?;
+            if bytes.len() != file.size || sha256(&bytes) != file.sha256 {
+                return Err(Unavailable);
+            }
+            for (slot, &Span(index, start, end)) in items.iter_mut().zip(plan) {
+                if index == i {
+                    *slot = json!({"path":file.path,"oid":file.oid,"offset":start,"end_offset":end,"size":file.size,
+                        "base64":STANDARD.encode(&bytes[start..end]),"eof":end==file.size});
+                }
+            }
         }
         // 192 KiB becomes 256 KiB in base64. Even 16 maximally escaped
         // 256-byte paths, metadata and the compact cursor fit below 512 KiB.
@@ -512,7 +518,7 @@ fn split_page(plan: &[Span]) -> (&[Span], &[Span]) {
     (plan, &[])
 }
 
-pub fn serve(owner: &str, workspace: &str, mappings: &[String]) -> anyhow::Result<()> {
+fn parse_mappings(mappings: &[String]) -> anyhow::Result<BTreeMap<String, PathBuf>> {
     let mut repos = BTreeMap::new();
     for mapping in mappings {
         let (name, root) = mapping
@@ -524,7 +530,23 @@ pub fn serve(owner: &str, workspace: &str, mappings: &[String]) -> anyhow::Resul
             "Invalid repository mapping"
         );
     }
+    Ok(repos)
+}
+
+pub fn serve(
+    owner: &str,
+    workspace: &str,
+    mappings: &[String],
+    common: &[String],
+) -> anyhow::Result<()> {
+    let repos = parse_mappings(mappings)?;
+    let common_dirs = parse_mappings(common)?;
+    anyhow::ensure!(
+        common_dirs.keys().all(|k| repos.contains_key(k)),
+        "Unknown common directory alias"
+    );
     let access = Access {
+        common_dirs: &common_dirs,
         owner_id: owner,
         workspace_id: workspace,
         repos: &repos,

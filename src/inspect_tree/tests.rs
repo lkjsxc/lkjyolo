@@ -4,10 +4,18 @@ use std::{fs, os::unix::fs::symlink, path::Path, process::Command, sync::Barrier
 struct Repo {
     dir: tempfile::TempDir,
     repos: BTreeMap<String, PathBuf>,
+    common_dirs: BTreeMap<String, PathBuf>,
     reader: Inspector,
 }
 
 fn git(dir: &Path, args: &[&str]) -> String {
+    String::from_utf8(git_bytes(dir, args))
+        .unwrap()
+        .trim()
+        .into()
+}
+
+fn git_bytes(dir: &Path, args: &[&str]) -> Vec<u8> {
     let out = Command::new("git")
         .current_dir(dir)
         .env_clear()
@@ -27,7 +35,7 @@ fn git(dir: &Path, args: &[&str]) -> String {
         "{args:?} {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    String::from_utf8(out.stdout).unwrap().trim().into()
+    out.stdout
 }
 
 impl Repo {
@@ -59,6 +67,7 @@ impl Repo {
         Self {
             dir,
             repos,
+            common_dirs: BTreeMap::new(),
             reader: Inspector::new().unwrap(),
         }
     }
@@ -67,6 +76,7 @@ impl Repo {
             owner_id: "alice",
             workspace_id: "ws",
             repos: &self.repos,
+            common_dirs: &self.common_dirs,
         }
     }
     fn call(&self, r: &Value) -> Value {
@@ -201,7 +211,7 @@ fn split_bytes_bounds_and_changed() {
     }
     let mut outside = req;
     outside["ranges"][0]["path"] = json!("b");
-    assert_eq!(r.call(&outside)["code"], "missing");
+    assert_eq!(r.call(&outside)["code"], "invalid");
 }
 
 #[test]
@@ -241,7 +251,17 @@ fn pages_replay_scopes_and_expiry() {
     bad["request_id"] = json!("other");
     assert_eq!(r.call(&bad), unavailable);
     bad = page.clone();
-    bad["cursor"] = json!(format!("z{}", page["cursor"].as_str().unwrap()));
+    let sealed = URL_SAFE_NO_PAD
+        .decode(page["cursor"].as_str().unwrap())
+        .unwrap();
+    assert!(sealed.len() > 12 + aead::CHACHA20_POLY1305.tag_len());
+    for i in [12, sealed.len() - 1] {
+        let mut bytes = sealed.clone();
+        bytes[i] ^= 1;
+        bad["cursor"] = json!(URL_SAFE_NO_PAD.encode(bytes));
+        assert_eq!(r.call(&bad), unavailable);
+    }
+    bad["cursor"] = json!(URL_SAFE_NO_PAD.encode(&sealed[..11]));
     assert_eq!(r.call(&bad), unavailable);
     let mut result = first;
     let mut count = 0;
@@ -289,11 +309,21 @@ fn pruned_and_redirected_objects_never_fall_back() {
         other.to_str().unwrap(),
     )
     .unwrap();
+    assert_eq!(r.call(&req)["code"], "unavailable");
+    fs::remove_file(r.dir.path().join(".git/objects/info/alternates")).unwrap();
     r.git(&["replace", oid, &r.git(&["rev-parse", "HEAD:b"])]);
+    assert_eq!(r.call(&req)["code"], "unavailable");
+    r.git(&["pack-refs", "--all"]);
+    let replace = r.dir.path().join(".git/refs/replace");
+    if replace.exists() {
+        fs::remove_dir(replace).unwrap();
+    }
+    assert_eq!(r.call(&req)["code"], "unavailable");
+    r.git(&["replace", "-d", oid]);
     assert_eq!(r.call(&req)["items"][0]["size"], 5);
     fs::remove_file(r.object(oid)).unwrap();
-    assert_eq!(r.call(&req)["code"], "missing");
-    assert_eq!(r.call(&manifest(&["d/a"]))["code"], "missing");
+    assert_eq!(r.call(&req)["code"], "unavailable");
+    assert_eq!(r.call(&manifest(&["d/a"]))["code"], "unavailable");
     symlink(alternate.object(oid), r.object(oid)).unwrap();
     assert_eq!(r.call(&req)["code"], "unavailable");
     fs::remove_file(r.object(oid)).unwrap();
@@ -314,6 +344,15 @@ fn packed_ancestors_sha1_and_sha256() {
         let head = new["commit"].as_str().unwrap();
         let parent = old["commit"].as_str().unwrap();
         r.git(&["gc", "--prune=now"]);
+        let mut store = r.access().open("repo").unwrap();
+        for version in [&old, &new] {
+            let oid = version["files"][0]["oid"].as_str().unwrap();
+            assert!(!r.object(oid).exists());
+            assert_eq!(
+                store.blob(oid, MAX_BLOB).unwrap(),
+                git_bytes(r.dir.path(), &["cat-file", "blob", oid])
+            );
+        }
         assert_eq!(r.map(&["b"])["files"], new["files"]);
         let mut req = manifest(&["b"]);
         req["revision"] = json!(parent);
@@ -355,7 +394,7 @@ fn object_and_expansion_caps() {
 }
 
 #[test]
-fn owner_count_bytes_and_global_eviction() {
+fn owner_count_bytes_and_global_isolation() {
     let r = Repo::new("sha1");
     let first = r.map(&["b"]);
     for _ in 1..16 {
@@ -371,16 +410,16 @@ fn owner_count_bytes_and_global_eviction() {
     // Simulate maximum-sized cache charges without allocating 128 MiB.
     Arc::get_mut(&mut fixture).unwrap().charge = 16 << 20;
     for _ in 0..3 {
-        cache.insert(fixture.clone());
+        cache.insert(fixture.clone()).unwrap();
     }
     assert_eq!(cache.0.len(), 2);
-    for n in 0..8 {
+    for n in 0..6 {
         let entry = Snapshot {
             owner: n.to_string(),
             handle: n.to_string(),
             workspace: "ws".into(),
             repo: "repo".into(),
-            directory: (0, 0),
+            directory: [(0, 0); 3],
             commit: String::new(),
             tree: String::new(),
             files: vec![],
@@ -388,10 +427,26 @@ fn owner_count_bytes_and_global_eviction() {
             created: Instant::now(),
             charge: 16 << 20,
         };
-        cache.insert(Arc::new(entry));
+        cache.insert(Arc::new(entry)).unwrap();
     }
     assert_eq!(cache.0.len(), 8);
-    assert_eq!(cache.0[0].owner, "0");
+    let handle = cache.0[0].handle.clone();
+    drop(cache);
+    let bob = Access {
+        owner_id: "bob",
+        ..r.access()
+    };
+    assert_eq!(
+        r.reader
+            .request(&bob, manifest(&["b"]).to_string().as_bytes())["code"],
+        "limit"
+    );
+    let mut retained = q;
+    retained["snapshot"] = json!(handle);
+    assert_eq!(r.call(&retained)["status"], "done");
+    r.map(&["b"]);
+    let cache = r.reader.cache.lock().unwrap();
+    assert_eq!(cache.0.iter().filter(|s| s.owner != "alice").count(), 6);
 }
 
 #[test]
@@ -443,3 +498,98 @@ fn oversized_header_and_wrong_object_type() {
         assert_eq!(r.call(&manifest(&["b"]))["code"], code);
     }
 }
+
+#[test]
+fn linked_worktree_requires_scoped_grants_and_rechecks_pointers() {
+    let mut r = Repo::new("sha1");
+    let temp = tempfile::tempdir().unwrap();
+    let linked = temp.path().join("linked");
+    r.git(&["worktree", "add", "-qb", "side", linked.to_str().unwrap()]);
+    fs::write(linked.join("b"), b"side").unwrap();
+    git(&linked, &["commit", "-qam", "side"]);
+    let common = r.dir.path().join(".git");
+    let private = common.join("worktrees/linked");
+    r.repos.insert("repo".into(), linked.clone());
+    let req = manifest(&["b"]);
+    let denied = json!({"status":"error","code":"unavailable"});
+    assert_eq!(r.call(&req), denied);
+    r.common_dirs.insert("different".into(), common.clone());
+    assert_eq!(r.call(&req), denied);
+    r.common_dirs.insert("repo".into(), common.clone());
+    let m = r.map(&["b"]);
+    assert_eq!(m["commit"], git(&linked, &["rev-parse", "HEAD"]));
+    assert_ne!(m["commit"], r.git(&["rev-parse", "HEAD"]));
+    let q = bundle(&m, &[(0, 4)]);
+    r.git(&["gc", "--prune=now"]);
+    assert_eq!(r.call(&q)["items"][0]["base64"], STANDARD.encode(b"side"));
+    r.common_dirs.remove("repo");
+    assert_eq!(r.call(&q), denied);
+    r.common_dirs.insert("repo".into(), common.clone());
+    let pointer = linked.join(".git");
+    let original = fs::read(&pointer).unwrap();
+    for path in [
+        common.join("../.git/worktrees/linked"),
+        temp.path().join("other/worktrees/linked"),
+    ] {
+        fs::write(&pointer, format!("gitdir: {}\n", path.display())).unwrap();
+        assert_eq!(r.call(&q), denied);
+    }
+    fs::write(&pointer, original).unwrap();
+    for bad in ["../../..", "/", "../..\nextra", "../../../.git"] {
+        fs::write(private.join("commondir"), bad).unwrap();
+        assert_eq!(r.call(&q), denied);
+    }
+    fs::write(private.join("commondir"), common.to_str().unwrap()).unwrap();
+    assert_eq!(r.call(&q)["status"], "done");
+    for path in [
+        pointer,
+        private.join("commondir"),
+        private.join("HEAD"),
+        common.join("worktrees"),
+        common.clone(),
+        linked.clone(),
+    ] {
+        let saved = path.with_extension("saved");
+        fs::rename(&path, &saved).unwrap();
+        symlink(&saved, &path).unwrap();
+        assert_eq!(r.call(&req), denied, "{}", path.display());
+        fs::remove_file(&path).unwrap();
+        fs::rename(saved, path).unwrap();
+    }
+    fs::write(private.join("gitdir"), "/elsewhere/.git").unwrap();
+    assert_eq!(r.call(&req), denied);
+}
+
+#[test]
+fn linked_within_grant_and_bare_repository() {
+    let mut r = Repo::new("sha1");
+    let common = r.dir.path().join(".git");
+    r.repos.insert("repo".into(), common.clone());
+    let commit = r.map(&["b"])["commit"].clone();
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let private = common.join("worktrees/inner");
+    fs::create_dir_all(&private).unwrap();
+    fs::write(private.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::write(private.join("commondir"), "../..\n").unwrap();
+    fs::write(private.join("gitdir"), root.join(".git").to_str().unwrap()).unwrap();
+    fs::rename(common, root.join("db")).unwrap();
+    fs::write(root.join(".git"), "gitdir: db/worktrees/inner\n").unwrap();
+    r.repos.insert("repo".into(), root.to_owned());
+    assert_eq!(r.map(&["b"])["commit"], commit);
+}
+
+#[test]
+fn interleaved_ranges_keep_request_order() {
+    let r = Repo::new("sha1");
+    let m = r.map(&["b", "d/a"]);
+    let mut q = bundle(&m, &[(1, 1), (1, 1), (2, 1)]);
+    q["ranges"][1]["path"] = json!("d/a");
+    q["ranges"][1]["oid"] = m["files"][1]["oid"].clone();
+    let reply = r.call(&q);
+    for (i, byte) in [1, 255, 2].into_iter().enumerate() {
+        assert_eq!(reply["items"][i]["base64"], STANDARD.encode([byte]));
+    }
+}
+
+mod packs;
