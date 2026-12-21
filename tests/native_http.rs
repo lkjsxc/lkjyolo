@@ -237,14 +237,23 @@ fn http_exec_streams_refs_replay_background_cancel_timeout_and_warnings() {
     let args = json!({"request_id":"background","cmd":"printf begin; printf warn >&2; sleep .4; printf end; exit 9","yield_time_ms":10});
     let initial = server.saved(server.call("exec_command", args.clone()));
     let sid = initial["session_id"].as_str().unwrap();
-    std::thread::sleep(Duration::from_millis(500));
-    let sessions = server.call("list_sessions", json!({}));
-    let found = sessions["sessions"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|s| s["session_id"] == sid)
-        .unwrap();
+    // Observe completion without consuming the pending output. A fixed sleep
+    // can expire before the worker commits the exit status on a busy host.
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let found = loop {
+        let sessions = server.call("list_sessions", json!({}));
+        let session = sessions["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["session_id"] == sid)
+            .unwrap();
+        if session["status"] != "running_at_last_observation" {
+            break session.clone();
+        }
+        assert!(Instant::now() < deadline, "{session}");
+        std::thread::sleep(Duration::from_millis(50));
+    };
     assert_eq!(found["status"], "exited");
     assert_eq!(found["exit_code"], 9);
     assert!(found["workdir"].is_string());

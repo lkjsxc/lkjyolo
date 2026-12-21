@@ -66,7 +66,10 @@ pub fn schema(j: &Journal) -> Result<()> {
         session_id TEXT PRIMARY KEY, data TEXT NOT NULL,
         cancel INTEGER NOT NULL DEFAULT 0,
         stdout_offset INTEGER NOT NULL DEFAULT 0, stderr_offset INTEGER NOT NULL DEFAULT 0);
-        CREATE INDEX IF NOT EXISTS requests_generation ON requests(generation,updated);",
+        CREATE INDEX IF NOT EXISTS requests_generation ON requests(generation,updated);
+        CREATE INDEX IF NOT EXISTS pipe_retained_by_start
+            ON pipe_sessions(json_extract(data,'$.started_at'))
+            WHERE json_extract(data,'$.logs_expired') = 0;",
     )?;
     Ok(())
 }
@@ -110,30 +113,41 @@ fn alive(job: &Job) -> bool {
 
 fn jobs(j: &Journal) -> Result<Vec<Job>> {
     schema(j)?;
-    let mut stmt = j.db.prepare("SELECT data FROM pipe_sessions")?;
-    let values = stmt
-        .query_map([], |r| r.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    values
-        .iter()
-        .map(|v| Ok(serde_json::from_str(v)?))
-        .collect()
+    load_jobs(j, "SELECT data FROM pipe_sessions")
+}
+
+// Keep the predicate identical to the partial index. Admission holds a global
+// lock, so even decoding expired command history here serializes every start.
+const RETAINED_JOBS: &str = "SELECT data FROM pipe_sessions
+    WHERE json_extract(data,'$.logs_expired') = 0
+    ORDER BY json_extract(data,'$.started_at')";
+
+fn load_jobs(j: &Journal, sql: &str) -> Result<Vec<Job>> {
+    let mut stmt = j.db.prepare(sql)?;
+    let mut rows = stmt.query([])?;
+    let mut jobs = Vec::new();
+    while let Some(row) = rows.next()? {
+        jobs.push(serde_json::from_slice(row.get_ref(0)?.as_bytes()?)?);
+    }
+    Ok(jobs)
 }
 
 /// Reserve two full stream caps per retained job, including active jobs. Only
 /// completed/dead jobs may be evicted. This bounds disk without a global lock
 /// on every captured chunk; retention is enforced on the next admission.
 fn admit(state: &Path, j: &Journal) -> Result<()> {
-    let mut all = jobs(j)?;
+    let retained = load_jobs(j, RETAINED_JOBS)?;
     ensure!(
-        all.iter().filter(|job| !job.finished && alive(job)).count() < MAX_RUNNING,
+        retained
+            .iter()
+            .filter(|job| !job.finished && alive(job))
+            .count()
+            < MAX_RUNNING,
         "Native running command quota reached (512); poll or cancel an existing session"
     );
-    all.sort_by(|a, b| a.started_at.total_cmp(&b.started_at));
-    let mut reserved = all.iter().filter(|s| !s.logs_expired).count() as u64 * STREAM_CAP * 2;
-    for mut job in all {
-        if !job.logs_expired
-            && (job.finished || !alive(&job))
+    let mut reserved = retained.len() as u64 * STREAM_CAP * 2;
+    for mut job in retained {
+        if (job.finished || !alive(&job))
             && (now() - job.started_at > RETENTION || reserved + STREAM_CAP * 2 > STORE_CAP)
         {
             for stream in 0..2 {
@@ -1069,6 +1083,75 @@ mod tests {
         let mut dispatched = false;
         assert!(run(dir.path(), &j, &row, &args, &mut dispatched).is_err());
         assert!(!dispatched);
+    }
+
+    #[test]
+    fn admission_indexes_existing_history_and_evicts_the_oldest_inactive_job() {
+        let dir = fixture();
+        let (_, j) = execute(dir.path(), json!({"cmd":"true","yield_time_ms":10000}));
+        let mut job = jobs(&j).unwrap().remove(0);
+        // Recreate an existing full store, inserted newest first. The oldest
+        // retained job is still running. Older, expired history must stay visible.
+        j.db.execute_batch("DROP INDEX pipe_retained_by_start; DELETE FROM pipe_sessions; BEGIN")
+            .unwrap();
+        let capacity = STORE_CAP / (2 * STREAM_CAP);
+        let start = now() - capacity as f64;
+        for i in (0..=capacity).rev() {
+            job.session_id = format!("pipe-{i}");
+            job.started_at = start + i as f64;
+            job.logs_expired = i == 0;
+            job.finished = i != 1;
+            j.db.execute(
+                "INSERT INTO pipe_sessions(session_id,data) VALUES(?,?)",
+                params![job.session_id, serde_json::to_string(&job).unwrap()],
+            )
+            .unwrap();
+        }
+        j.db.execute_batch("COMMIT").unwrap();
+        schema(&j).unwrap();
+        let plan: String =
+            j.db.query_row(&format!("EXPLAIN QUERY PLAN {RETAINED_JOBS}"), [], |row| {
+                row.get(3)
+            })
+            .unwrap();
+        assert!(plan.contains("pipe_retained_by_start"), "{plan}");
+        admit(dir.path(), &j).unwrap();
+        assert_eq!(jobs(&j).unwrap().len() as u64, capacity + 1);
+        let retained = load_jobs(&j, RETAINED_JOBS).unwrap();
+        assert_eq!(retained.len() as u64, capacity - 1);
+        assert_eq!(retained[0].session_id, "pipe-1");
+        assert_eq!(retained[1].session_id, "pipe-3");
+        assert!(get(&j, "pipe-2").unwrap().logs_expired);
+    }
+
+    #[test]
+    fn admission_counts_live_jobs_even_when_their_logs_are_old() {
+        let dir = fixture();
+        let (_, j) = execute(dir.path(), json!({"cmd":"true","yield_time_ms":10000}));
+        let mut job = jobs(&j).unwrap().remove(0);
+        job.finished = false;
+        job.started_at = now() - RETENTION - 1.0;
+        j.db.execute_batch("BEGIN").unwrap();
+        for i in 0..MAX_RUNNING {
+            job.session_id = format!("pipe-live-{i}");
+            j.db.execute(
+                "INSERT INTO pipe_sessions(session_id,data) VALUES(?,?)",
+                params![job.session_id, serde_json::to_string(&job).unwrap()],
+            )
+            .unwrap();
+        }
+        j.db.execute_batch("COMMIT").unwrap();
+        assert!(
+            admit(dir.path(), &j)
+                .unwrap_err()
+                .to_string()
+                .contains("quota")
+        );
+        job.worker_fingerprint = "lost".into();
+        save(&j, &job).unwrap();
+        admit(dir.path(), &j).unwrap();
+        assert!(get(&j, &job.session_id).unwrap().logs_expired);
+        assert!(!get(&j, "pipe-live-0").unwrap().logs_expired);
     }
 
     #[test]
