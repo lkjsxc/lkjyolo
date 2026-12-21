@@ -110,7 +110,7 @@ struct Range {
 // Derived struct deserializers also accept positional sequences. Require
 // an object while retaining duplicate-key checks in the derived visitor.
 #[derive(Serialize)]
-struct MapObject<T>(T);
+pub(crate) struct MapObject<T>(pub(crate) T);
 
 impl<'de, T: Deserialize<'de>> Deserialize<'de> for MapObject<T> {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {

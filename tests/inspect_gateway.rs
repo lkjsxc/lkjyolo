@@ -271,6 +271,23 @@ fn authenticated_replay_rotation_and_revocation_purge() {
 }
 
 #[test]
+fn inspection_authentication_precedes_json_tree_parsing() {
+    let f = Fixture::new();
+    let h = f.start(1, 2);
+    // Valid JSON beyond Value's recursion limit. Admission can skip the
+    // nested field, but building a request tree would return a parse error.
+    let nested = format!("{}0{}", "[".repeat(256), "]".repeat(256));
+    let body =
+        rpc(status("unknown"))
+            .to_string()
+            .replacen('{', &format!(r#"{{"extra":{nested},"#), 1);
+    assert_eq!(h.post("wrong", body.clone()).status(), 401);
+    let response = h.post(TOKEN, body);
+    assert_eq!(response.status(), 400);
+    assert_eq!(response.json::<Value>().unwrap()["error"]["code"], -32700);
+}
+
+#[test]
 fn disconnected_dag_holds_capacity_but_controls_stay_available() {
     let f = Fixture::new();
     let h = f.start(1, 2);
@@ -286,6 +303,11 @@ fn disconnected_dag_holds_capacity_but_controls_stay_available() {
     socket.read_exact(&mut [0]).unwrap();
     drop(socket);
     assert_eq!(h.permits(), 1);
+    // Positional arrays cannot claim the reserved control permit.
+    assert_eq!(
+        h.post(TOKEN, rpc(json!(["status"])).to_string()).status(),
+        429
+    );
     assert_eq!(
         h.post(TOKEN, rpc(graph("overflow", "small")).to_string())
             .status(),

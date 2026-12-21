@@ -53,6 +53,42 @@ impl Inspection {
     }
 }
 
+// Admission only. Borrow unescaped strings and skip unrelated fields (including
+// entire node arrays) without constructing a JSON tree before authentication.
+pub(super) fn is_control(bytes: &[u8]) -> bool {
+    use crate::inspect_tree::MapObject;
+    use std::borrow::Cow;
+
+    #[derive(Deserialize)]
+    struct Probe<'a> {
+        #[serde(borrow)]
+        method: Cow<'a, str>,
+        #[serde(borrow)]
+        params: MapObject<Params<'a>>,
+    }
+    #[derive(Deserialize)]
+    struct Params<'a> {
+        #[serde(borrow)]
+        name: Cow<'a, str>,
+        #[serde(borrow)]
+        arguments: MapObject<Arguments<'a>>,
+    }
+    #[derive(Deserialize)]
+    struct Arguments<'a> {
+        #[serde(borrow)]
+        op: Cow<'a, str>,
+    }
+
+    let Ok(MapObject(req)) = serde_json::from_slice::<MapObject<Probe>>(bytes) else {
+        return false;
+    };
+    let MapObject(params) = req.params;
+    let MapObject(args) = params.arguments;
+    req.method == "tools/call"
+        && params.name == "inspect_dag"
+        && matches!(args.op.as_ref(), "status" | "cancel")
+}
+
 // Parse the original wire document again with typed visitors. Value alone
 // would silently discard duplicate keys before computing the graph digest.
 #[derive(Deserialize)]

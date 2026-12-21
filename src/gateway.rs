@@ -10,7 +10,7 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use axum::{
     Router,
-    body::to_bytes,
+    body::{Body, Bytes, to_bytes},
     extract::{Request, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
@@ -828,31 +828,15 @@ pub fn validate_protocol(headers: &HeaderMap, request: &Value) -> Result<&'stati
     Ok(version)
 }
 
-async fn read_request(
-    body: axum::body::Body,
-) -> std::result::Result<(axum::body::Bytes, Value), Response> {
-    let bytes = match tokio::time::timeout(Duration::from_secs(15), to_bytes(body, MAX_BODY)).await
-    {
-        Ok(Ok(b)) => b,
-        Ok(Err(_)) => return Err(StatusCode::PAYLOAD_TOO_LARGE.into_response()),
-        Err(_) => return Err(StatusCode::REQUEST_TIMEOUT.into_response()),
-    };
-    let request: Value = match serde_json::from_slice(&bytes) {
-        Ok(v) => v,
-        Err(_) => {
-            return Err(error(
-                StatusCode::BAD_REQUEST,
-                Value::Null,
-                -32700,
-                "Invalid JSON",
-            ));
-        }
-    };
-    Ok((bytes, request))
+async fn read_body(body: Body) -> Result<Bytes, StatusCode> {
+    tokio::time::timeout(Duration::from_secs(15), to_bytes(body, MAX_BODY))
+        .await
+        .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
+        .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)
 }
 
 async fn handle(State(server): State<Arc<Server>>, request: Request) -> Response {
-    let (parts, body) = request.into_parts();
+    let (parts, mut body) = request.into_parts();
     let headers = parts.headers;
     if header_str(&headers, "host") != Some(server.authority.as_str())
         || (headers.contains_key("origin")
@@ -868,25 +852,18 @@ async fn handle(State(server): State<Arc<Server>>, request: Request) -> Response
         server.admission.stages.auth_denied.fetch_add(1, Relaxed);
         return unauthorized(&server);
     };
-    // Classify only for admission. Never use a caller claim for identity.
-    // Bound pre-authentication body reads separately when controls are enabled.
-    let mut body = Some(body);
-    let (parsed, reserve) = if let Some(inspection) = &server.inspection {
+    // Bound pre-authentication reads and reserve the last permit for controls.
+    // Keep only the wire bytes until the caller has authenticated.
+    let (buffered, reserve) = if let Some(inspection) = &server.inspection {
         let Ok(_reader) = inspection.ingress.try_acquire() else {
             return StatusCode::TOO_MANY_REQUESTS.into_response();
         };
-        let pair = match read_request(body.take().unwrap()).await {
-            Ok(pair) => pair,
-            Err(response) => return response,
+        let bytes = match read_body(std::mem::take(&mut body)).await {
+            Ok(bytes) => bytes,
+            Err(status) => return status.into_response(),
         };
-        let req = &pair.1;
-        let control = req["method"] == "tools/call"
-            && req["params"]["name"] == "inspect_dag"
-            && matches!(
-                req["params"]["arguments"]["op"].as_str(),
-                Some("status" | "cancel")
-            );
-        (Some(pair), usize::from(!control))
+        let control = inspection::is_control(&bytes);
+        (Some(bytes), usize::from(!control))
     } else {
         (None, 0)
     };
@@ -953,12 +930,15 @@ async fn handle(State(server): State<Arc<Server>>, request: Request) -> Response
             "Accept must list both application/json and text/event-stream",
         );
     }
-    let (bytes, request) = match parsed {
-        Some(pair) => pair,
-        None => match read_request(body.unwrap()).await {
-            Ok(pair) => pair,
-            Err(response) => return response,
+    let bytes = match buffered {
+        Some(bytes) => bytes,
+        None => match read_body(body).await {
+            Ok(bytes) => bytes,
+            Err(status) => return status.into_response(),
         },
+    };
+    let Ok(request) = serde_json::from_slice::<Value>(&bytes) else {
+        return error(StatusCode::BAD_REQUEST, Value::Null, -32700, "Invalid JSON");
     };
     let id = request.get("id").cloned().unwrap_or(Value::Null);
     if request["jsonrpc"] != "2.0"
