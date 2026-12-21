@@ -28,7 +28,7 @@ ChatGPT / Codex
 ## 他の人に使ってもらう
 
 [利用開始ガイド](docs/getting-started.md)にアカウント申請、各自の環境作成、OAuth接続をまとめています。
-0.4.0のgatewayは認証ユーザーごとに所有ワークスペースを選び、実行前に所有者IDを検証します。
+0.4.1 の gateway は認証ユーザーごとに所有ワークスペースを選び、実行前に所有者IDを検証します。
 配布用ZIPは `target/release/lkjyolo package-plugin --portable` で作成でき、個人用App IDを含みません。
 同じオプションに `--endpoint https://your-coder.example/lkjyolo/mcp` を付けると別の配備先に対応します。
 
@@ -63,7 +63,7 @@ ARM Linux は upstream と lkjyolo をソースビルドし、
 > `exec_command` の結果には、サービス操作・本番反映・破壊的 git・秘密情報ファイルらしいコマンドに対して非ブロックの `warnings` を付けます。
 > 旧形式（`request_id` 必須を前提とした説明、「実行環境が未指定なら既定で使う」という自動選択文言）との互換は維持しません。
 
-専用 URL は `https://coder.lkjsxc.com/lkjyolo/mcp`。プラグイン 0.6.5 の内部名・表示名は **lkjyolo**。
+専用 URL は `https://coder.lkjsxc.com/lkjyolo/mcp`。プラグイン 0.6.6 の内部名・表示名は **lkjyolo**。
 このサーバーで lkjsxc のアカウントに接続すると、コマンドは Coder ワークスペース `devmain` 内で直接実行されます。
 プロジェクトは `/home/coder/workspace` 配下にあります。`hostname` が返すコンテナ名はワークスペース名と異なることがあります。
 シェルを持たないクライアントからの「実装して」「バグを直して」「テストして」のような実行依頼を対象にします。
@@ -74,7 +74,7 @@ AI 向けのツール説明・スキル手順・選択用の説明は英語に�
 画面の説明と利用ガイドは日本語を維持し、スキルには日本語の依頼例も含めています。
 応答にはユーザーの言語を使います。
 
-ChatGPT 用の ZIP (`dist/lkjyolo-0.6.5.zip`) は `.app.json` で既存の **lkjyolo MCP** 接続を参照します。
+ChatGPT 用の ZIP (`dist/lkjyolo-0.6.6.zip`) は `.app.json` で既存の **lkjyolo MCP** 接続を参照します。
 `target/release/lkjyolo package-plugin` で作成し、ChatGPT の既存プラグインに新バージョンとしてアップロードします。
 ChatGPT ではリモート HTTPS の MCP 宣言も Desktop only の判定対象になるため、標準の ZIP から MCP 宣言を除外しています。
 ソースは `plugins/lkjyolo` です。MCP に直接接続するクライアント用の ZIP は `package-plugin --portable` で作成します。
@@ -89,7 +89,7 @@ Coder サーバーとワークスペースは引き続き実行基盤として�
 | `read_file` | ファイル・ディレクトリ・省略ログの読み取り |
 | `apply_patch` | 更新前 SHA-256 を確認した作成・全文置換・削除 |
 | `list_sessions` | 開始済みセッションの一覧（コマンド・作業ディレクトリ・最後に観測した状態）。`session_id` を失った後の再発見用 |
-| `get_result` | 通信断後の結果回収、最近の依頼一覧 |
+| `get_result` | 通信断後の結果回収、最近の依頼一覧、ツール定義の照合 |
 
 変更操作とポーリングには一意の `request_id` を付けます。返り値は直接読める JSON で、
 Coder の output の中から別の JSON を取り出す必要はありません。
@@ -132,7 +132,9 @@ TERM、250 ms 後も続いていれば KILL を送ります。`write_stdin(chars
 大きい処理は環境内のコマンドで行えます。ファイル編集は各ファイル単位で atomic rename します。
 バッチ全体のトランザクションや、外部エディターとの同時編集の排他は提供しません。
 
-CLI の `exec/start/input/poll/wait/interrupt/result/requests/sessions/log` も引き続き利用できます。
+`write_stdin` の `wait_seconds` は省略または 0 で即時、空入力のときだけ 15〜35 の整数で待機できます。
+CLI では `poll SESSION` と `wait --seconds 15 SESSION` を使い分けます。
+`yield_time_ms` は `exec_command` 専用で 10〜10000 ms です。
 
 ## 権限と持続性
 
@@ -215,9 +217,18 @@ gateway の同時リクエスト上限は設定の `permit_limit`（既定16、1
 認証開始から blocking tool call の完了までを1枠とし、枠が満杯の場合は HTTP 429、JSON の
 `error.data.cause=global_permit_limit` と `Retry-After: 1`（再試行の目安であり、空き枠の保証ではない）を返します。
 gateway の stderr に拒否ごとに1行、上限と保持中の枠の認証済み ID（未認証の場合は null）、固定の tool 名または処理段階、経過時間を記録します。
-Bearer token・引数・コマンド・本文は記録しません。公開の `/lkjyolo/healthz` には集計値
-`global_permit_limit`、`global_permits_in_use`、`global_permit_refusals_total` のみを追加し、保持者情報は返しません。
-拒否カウンタは gateway プロセス単位で、再起動時にリセットされます。
+Bearer token・引数・コマンド・本文は記録しません。公開の `/lkjyolo/healthz` は保持者情報を返しません。
+同時実行の上限・使用数・拒否累計に加え、`process_started_unix` とプロセス単位の集計 `stages` を返します。
+再起動で各カウンタはゼロに戻ります。
+
+## ツールが見つからないとき
+
+認証済みの `get_result({"mode":"capabilities"})` はコマンドを実行せず、履歴にもアクセスしません。
+`request_id` と `limit` は指定できません。引数を空にすると履歴一覧になるので注意してください。
+`lkjyolo tools` の `contract.fingerprint` または配布 ZIP の `skills/manage-coder/references/tool-contract.json`
+にある `fingerprint` を `expected_fingerprint` に指定すると gateway の定義と比較できます。
+初回や旧 CLI では `workspace_version` が null になることがあります。
+照合の仕様、観測可能な範囲、カウンタの意味は [Discovery diagnostics](docs/discovery.md) にあります。
 
 ## 配置と運用
 

@@ -254,7 +254,13 @@ fn chatgpt_plugin_packaging_keeps_app_binding_without_mcp_declarations() {
             }
         }
     }
+    let contract = lkjyolo::mcp::contract(&lkjyolo::mcp::tools());
+    expected.insert(
+        "lkjyolo/skills/manage-coder/references/tool-contract.json".to_owned(),
+        serde_json::to_vec_pretty(&contract).unwrap(),
+    );
     let result = plugin_zip(&source, tmp.path()).unwrap();
+    assert_eq!(result["fingerprint"], contract["fingerprint"]);
     assert_eq!(result["files"], expected.len());
     let file = fs::File::open(result["archive"].as_str().unwrap()).unwrap();
     let mut zip = zip::ZipArchive::new(file).unwrap();
@@ -293,6 +299,9 @@ fn portable_plugin_packaging_keeps_direct_mcp_and_endpoint_override() {
     let mut zip = zip::ZipArchive::new(file).unwrap();
     assert!(zip.by_name("lkjyolo/.app.json").is_err());
     let mut read = |name| -> Value { serde_json::from_reader(zip.by_name(name).unwrap()).unwrap() };
+    let contract = read("lkjyolo/skills/manage-coder/references/tool-contract.json");
+    assert_eq!(contract, lkjyolo::mcp::contract(&lkjyolo::mcp::tools()));
+    assert_eq!(result["fingerprint"], contract["fingerprint"]);
     let manifest = read("lkjyolo/plugin.json");
     assert!(manifest["extensions"]["com.openai"].get("apps").is_none());
     let legacy = read("lkjyolo/.codex-plugin/plugin.json");

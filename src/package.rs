@@ -265,7 +265,16 @@ pub fn plugin_zip_options(
         archive.write_all(&data)?;
         file_count += 1;
     }
+    let contract = crate::mcp::contract(&crate::mcp::tools());
+    archive.start_file(
+        "lkjyolo/skills/manage-coder/references/tool-contract.json",
+        options,
+    )?;
+    archive.write_all(&serde_json::to_vec_pretty(&contract)?)?;
+    file_count += 1;
     let data = archive.finish()?.into_inner();
     atomic_write(&target, &data, 0o644)?;
-    Ok(json!({"archive":target,"files":file_count,"plugin_version":version,"portable":portable}))
+    Ok(
+        json!({"archive":target,"files":file_count,"fingerprint":contract["fingerprint"],"plugin_version":version,"portable":portable}),
+    )
 }

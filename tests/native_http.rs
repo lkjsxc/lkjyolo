@@ -325,3 +325,42 @@ fn http_exec_streams_refs_replay_background_cancel_timeout_and_warnings() {
     );
     assert!(!server._dir.path().join("state/daemon.json").exists());
 }
+
+#[test]
+fn disconnected_client_can_recover_receipt_without_repeating_work() {
+    use std::io::Write;
+    let server = Server::new();
+    let root = server._dir.path();
+    let args = json!({"request_id":"lost","cmd":"printf x >> marker; while [ ! -e release ]; do sleep .02; done; printf saved","timeout_ms":10000,"yield_time_ms":10000});
+    let body = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"exec_command","arguments":args}}).to_string();
+    let origin = server.url.strip_suffix("/lkjyolo/mcp").unwrap();
+    let authority = origin.strip_prefix("http://").unwrap();
+    let mut socket = std::net::TcpStream::connect(authority).unwrap();
+    write!(socket,"POST /lkjyolo/mcp HTTP/1.1\r\nHost: {authority}\r\nAuthorization: Bearer native-http-test-token-01234567890123456789\r\nAccept: application/json, text/event-stream\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",body.len()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !root.join("marker").exists() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(socket);
+    fs::write(root.join("release"), "").unwrap();
+    loop {
+        let health: Value = server
+            .client
+            .get(format!("{origin}/lkjyolo/healthz"))
+            .send()
+            .unwrap()
+            .json()
+            .unwrap();
+        assert_eq!(health["stages"]["dispatch"], 1);
+        if health["global_permits_in_use"] == 0 {
+            assert_eq!(health["stages"]["receipt_success"], 1);
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let saved = server.saved(server.call("get_result", json!({"request_id":"lost"})));
+    assert_eq!(saved["stdout"], "saved");
+    assert_eq!(fs::read(root.join("marker")).unwrap(), b"x");
+}

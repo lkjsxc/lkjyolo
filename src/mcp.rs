@@ -37,8 +37,8 @@ pub fn tools() -> Value {
         ),
         tool(
             "write_stdin",
-            "Continue a session: poll newly captured stdout/stderr with empty chars, wait with wait_seconds 15..35 (empty chars only), or cancel the command process group with chars=\\u0003 (SIGINT, then SIGKILL after 250 ms if needed). Native pipes share the same transferable max_output_tokens budget as exec_command and have closed stdin; other input requires tty=true and returns merged terminal output. Cross-stream interleaving order is not guaranteed; use stdout_ref/stderr_ref and read_file to recover omitted raw bytes. Every distinct input or poll needs a fresh request_id if you supply one. Native final polls return finished=true, exit_code (null on signal), signal and duration_ms. Native running capacity is freed at exit; engine sessions need a final poll. Not idempotent: input sent twice is delivered twice; pass a stable request_id and a retry returns the first result instead of sending again.",
-            json!({"request_id":id,"session_id":string("Session ID returned by exec_command"),"chars":{"type":"string","default":""},"wait_seconds":integer(0,0,35),"max_output_tokens":integer(4096,1,32768)}),
+            "Poll new stdout/stderr with empty chars and wait_seconds=0 (default). To wait, pass 15..35 seconds with empty chars. Cancel the command process group with chars=\\u0003 (SIGINT, then SIGKILL after 250 ms if needed). Native pipes share the same transferable max_output_tokens budget as exec_command and have closed stdin; other input requires tty=true and returns merged terminal output. Cross-stream interleaving order is not guaranteed; use stdout_ref/stderr_ref and read_file to recover omitted raw bytes. Every distinct input or poll needs a fresh request_id if you supply one. Native final polls return finished=true, exit_code (null on signal), signal and duration_ms. Native running capacity is freed at exit; engine sessions need a final poll. Not idempotent: input sent twice is delivered twice; pass a stable request_id and a retry returns the first result instead of sending again.",
+            json!({"request_id":id,"session_id":string("Session ID returned by exec_command"),"chars":{"type":"string","default":""},"wait_seconds":{"type":"integer","default":0,"enum":std::iter::once(0).chain(15..=35).collect::<Vec<_>>(),"description":"Zero for input or immediate poll. Positive waits require empty chars."},"max_output_tokens":integer(4096,1,32768)}),
             &["session_id"],
             false
         ),
@@ -65,12 +65,49 @@ pub fn tools() -> Value {
         ),
         tool(
             "get_result",
-            "Recover a saved operation after disconnect without repeating it. With no request_id, list recent request summaries. queued/running: poll again; unknown: inspect effects before starting any replacement operation.",
-            json!({"request_id":string("Previously submitted operation ID"),"limit":integer(20,1,100)}),
+            "Recover a saved operation after disconnect without repeating it. With mode=capabilities, compare the authenticated server contract to an optional expected_fingerprint without running commands or reading history. Omit request_id and limit in that mode. With no arguments, list recent request summaries. queued/running: poll again; unknown: inspect effects before starting any replacement operation.",
+            json!({"request_id":string("Previously submitted operation ID"),"limit":integer(20,1,100),"mode":{"type":"string","enum":["capabilities"]},"expected_fingerprint":{"type":"string","pattern":"^[0-9a-f]{64}$","description":"Lowercase SHA-256, only for mode=capabilities."}}),
             &[],
             true
         )
     ])
+}
+
+// Hash the wire constraints, independent of tool order and editorial changes.
+// Sort all object keys. Array order (including protocol preference)
+// is part of this inventory format.
+pub fn contract(tools: &Value) -> Value {
+    fn strip_descriptions(value: &mut Value) {
+        match value {
+            Value::Object(map) => {
+                map.remove("description");
+                map.values_mut().for_each(strip_descriptions);
+            }
+            Value::Array(items) => items.iter_mut().for_each(strip_descriptions),
+            _ => {}
+        }
+    }
+    let mut schemas = serde_json::Map::new();
+    for tool in tools.as_array().expect("tool definitions") {
+        let mut schema = tool["inputSchema"].clone();
+        strip_descriptions(&mut schema);
+        schemas.insert(tool["name"].as_str().expect("tool name").into(), schema);
+    }
+    let mut inventory = json!({"protocol_versions":VERSIONS, "tools":schemas});
+    inventory.sort_all_objects();
+    let fingerprint = crate::util::sha256(inventory.to_string().as_bytes());
+    json!({"fingerprint":fingerprint, "inventory":inventory})
+}
+
+pub(crate) fn capabilities(args: &Value, workspace_version: Option<&str>) -> Value {
+    let fingerprint = &contract(&tools())["fingerprint"];
+    let compatibility = match args.get("expected_fingerprint") {
+        None => "unchecked",
+        Some(expected) if expected == fingerprint => "match",
+        Some(_) => "mismatch",
+    };
+    json!({"fingerprint":fingerprint, "server_version":VERSION,
+           "workspace_version":workspace_version, "compatibility":compatibility})
 }
 
 #[derive(Deserialize)]
@@ -317,6 +354,25 @@ pub fn validate(name: &str, args: &Value) -> Result<()> {
                 })?;
             }
         }
+        "get_result" if args.get("mode").is_some() => {
+            ensure!(
+                args["mode"] == "capabilities"
+                    && args
+                        .as_object()
+                        .unwrap()
+                        .keys()
+                        .all(|k| matches!(k.as_str(), "mode" | "expected_fingerprint")),
+                "Capability mode accepts only mode=capabilities and optional expected_fingerprint"
+            );
+            if let Some(expected) = args.get("expected_fingerprint") {
+                ensure!(
+                    expected.as_str().is_some_and(|s| s.len() == 64
+                        && s.bytes()
+                            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())),
+                    "expected_fingerprint must be 64 lowercase hex digits"
+                );
+            }
+        }
         "get_result" => {
             let a: ResultArgs = serde_json::from_value(args.clone())?;
             ensure!((1..=100).contains(&a.limit), "limit must be 1..100");
@@ -418,6 +474,9 @@ pub fn call(state: &Path, name: &str, args: Value) -> Result<Value> {
             return Ok(page_sessions(&runtime::sessions(state)?, &a));
         }
         "read_file" => return files::read(serde_json::from_value(args)?),
+        "get_result" if args["mode"] == "capabilities" => {
+            return Ok(capabilities(&args, Some(VERSION)));
+        }
         "get_result" => {
             let a: ResultArgs = serde_json::from_value(args)?;
             if let Some(id) = a.request_id {

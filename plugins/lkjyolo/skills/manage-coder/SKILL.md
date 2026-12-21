@@ -66,6 +66,14 @@ and ask only for details still needed to identify the target.
 | `list_sessions` | List sessions started by `exec_command` with their command, workdir and last known status; use it to find a background job after losing its `session_id`. |
 | `get_result` | Retrieve a saved receipt by `request_id`, or omit the ID to list recent requests. |
 
+For missing or stale actions, check the host binding and the tools actually
+offered in this turn. If available, call `get_result(mode="capabilities")`.
+This authenticated check runs no workspace commands and reads no history.
+Pass the `fingerprint` from the packaged `references/tool-contract.json` as
+`expected_fingerprint` to compare the package with the gateway. A match leaves
+host filtering possible. The last observed workspace version may be null.
+Omit both `request_id` and `limit`. An empty call would list recent requests.
+
 Give each `exec_command`, `write_stdin`, and `apply_patch` operation a unique
 `request_id`, such as `project-build-<random suffix>`. New work, input, and polls
 need new IDs; recovery after a transport failure uses the original ID.
@@ -101,8 +109,10 @@ Logs expire after seven days or earlier under the native 4 GiB store limit;
 `timeout_ms` optionally terminates the native command group (TERM, then KILL).
 `cancelled` / `timed_out` explain termination requests; check actual status too.
 A `session_id` means the process is still running. Collect output with
-`write_stdin(chars="")`. To wait longer, use empty `chars` and
-`wait_seconds=15..35`; omit `wait_seconds` when sending input.
+`write_stdin(session_id="red-fox", chars="", wait_seconds=0)`, substituting the
+returned ID. Zero is the default. To wait, use empty input and an integer from
+15 through 35, for example `write_stdin(session_id="red-fox", wait_seconds=15)`.
+Omit `wait_seconds` when sending input. Only `exec_command` uses `yield_time_ms` (10–10000).
 Send Ctrl-C with `chars="\u0003"` (native group INT, then KILL after 250 ms if needed). Native pipes reject other input. Start an interactive shell with
 `exec_command(cmd="/bin/bash", tty=true)`. Working directory changes, exported
 variables, and REPL state persist within that session, not across separate execs.

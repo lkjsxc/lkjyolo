@@ -107,10 +107,11 @@ pub enum Action {
     },
     Poll(SessionOptions),
     Interrupt(SessionOptions),
+    /// Wait 15..35 seconds with no input, or use 0 to poll immediately.
     Wait {
         #[command(flatten)]
         session: SessionOptions,
-        #[arg(long,default_value_t=35,value_parser=clap::value_parser!(u64).range(15..=40))]
+        #[arg(long,default_value_t=35,value_parser=parse_wait)]
         seconds: u64,
     },
     Call {
@@ -143,6 +144,13 @@ pub enum Action {
     Worker {
         request_id: String,
     },
+}
+
+fn parse_wait(value: &str) -> Result<u64, &'static str> {
+    match value.parse::<u64>() {
+        Ok(seconds @ (0 | 15..=35)) => Ok(seconds),
+        _ => Err("expected 0 or 15..35 seconds"),
+    }
 }
 
 pub fn decode_json(argument: &str) -> Result<Value> {
@@ -187,11 +195,16 @@ pub fn dispatch(cli: Cli) -> Result<Option<Value>> {
             let name = value["name"]
                 .as_str()
                 .ok_or_else(|| anyhow::anyhow!("Tool name required"))?;
-            crate::mcp::call(
+            let mut response = crate::mcp::call(
                 &state,
                 name,
                 value.get("arguments").cloned().unwrap_or(json!({})),
-            )?
+            )?;
+            // Transport metadata is opt-in so older gateways see unchanged results.
+            if value["include_version"] == true {
+                response["_workspace_version"] = json!(crate::VERSION);
+            }
+            response
         }
         Action::Setup {
             engine,
@@ -208,7 +221,10 @@ pub fn dispatch(cli: Cli) -> Result<Option<Value>> {
             endpoint,
         } => package::plugin_zip_options(&source, &output, portable, endpoint.as_deref())?,
         Action::Doctor => runtime::doctor(&state)?,
-        Action::Tools => json!({"tools":crate::mcp::tools()}),
+        Action::Tools => {
+            let tools = crate::mcp::tools();
+            json!({"tools":tools, "contract":crate::mcp::contract(&tools)})
+        }
         Action::Exec {
             request: options,
             cwd,
@@ -247,7 +263,11 @@ pub fn dispatch(cli: Cli) -> Result<Option<Value>> {
             json!({"session_id":session.session_id,"chars":chars}),
             &session.request,
         )?,
-        Action::Poll(session) => request(
+        Action::Poll(session)
+        | Action::Wait {
+            session,
+            seconds: 0,
+        } => request(
             &state,
             "write_stdin",
             json!({"session_id":session.session_id,"chars":""}),
@@ -270,13 +290,33 @@ pub fn dispatch(cli: Cli) -> Result<Option<Value>> {
             json,
             request_id,
             client_wait,
-        } => runtime::submit(
-            &state,
-            &tool,
-            &decode_json(&json)?,
-            request_id.as_deref(),
-            client_wait,
-        )?,
+        } => {
+            let mut args = decode_json(&json)?;
+            // Convert explicit waits to the same engine methods used by the
+            // dedicated poll and wait commands, including on PTYs.
+            let method = if matches!(tool.as_str(), "wait_for_exit" | "write_stdin")
+                && let Some(wait) = args.get("wait_seconds")
+            {
+                match wait.as_u64() {
+                    Some(0) => {
+                        args.as_object_mut().unwrap().remove("wait_seconds");
+                        args.as_object_mut()
+                            .unwrap()
+                            .entry("chars")
+                            .or_insert(json!(""));
+                        "write_stdin"
+                    }
+                    Some(15..=35) if args.get("chars").is_none_or(|c| c == "") => {
+                        args.as_object_mut().unwrap().remove("chars");
+                        "wait_for_exit"
+                    }
+                    _ => anyhow::bail!("wait_seconds must be 0, or 15..35 with empty chars"),
+                }
+            } else {
+                &tool
+            };
+            runtime::submit(&state, method, &args, request_id.as_deref(), client_wait)?
+        }
         Action::Result { request_id, wait } => runtime::collect(&state, &request_id, wait)?,
         Action::Requests { limit } => {
             let journal = Journal::new(&state)?;

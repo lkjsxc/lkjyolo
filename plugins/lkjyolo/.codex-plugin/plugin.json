@@ -17,7 +17,7 @@
     "shortDescription": "いつもの開発依頼を永続 Linux 環境で実行"
   },
   "name": "lkjyolo",
-  "version": "0.6.5",
+  "version": "0.6.6",
   "description": "From a client without its own shell, run commands and edit files directly inside the connected persistent Linux workspace. For lkjsxc's hosted connection, this is the devmain Coder workspace, with projects under /home/coder/workspace.",
   "author": {
     "name": "lkjsxc",

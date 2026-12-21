@@ -16,7 +16,7 @@ use axum::{
 };
 use base64::Engine as _;
 use reqwest::blocking::Client;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -25,7 +25,10 @@ use std::{
     net::{IpAddr, SocketAddr},
     os::unix::fs::MetadataExt,
     path::PathBuf,
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
     time::{Duration, Instant},
 };
 
@@ -98,13 +101,69 @@ pub struct Server {
     origin: String,
     authority: String,
     backend: Backend,
+    versions: WorkspaceVersions,
     admission: Arc<Admission>,
+}
+
+// A Coder CLI probe would start a shell and can trigger first-use installation.
+// Remember only numeric version observations from existing calls, per authenticated
+// route. No bearer, workspace name, output or raw identity is retained here.
+#[derive(Default)]
+struct WorkspaceVersions(Mutex<BTreeMap<String, (Instant, String)>>);
+
+impl WorkspaceVersions {
+    fn observe(&self, identity: &Identity, version: Option<Value>) {
+        let key = crate::util::sha256(identity.id.as_bytes());
+        let mut versions = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        versions.remove(&key);
+        let Some(Value::String(version)) = version else {
+            return;
+        };
+        if version.len() > 17
+            || version.split('.').count() != 3
+            || !version.split('.').all(|part| {
+                !part.is_empty() && part.len() <= 5 && part.bytes().all(|b| b.is_ascii_digit())
+            })
+        {
+            return;
+        }
+        if versions.len() >= 256 {
+            let oldest = versions
+                .iter()
+                .min_by_key(|(_, (time, _))| time)
+                .unwrap()
+                .0
+                .clone();
+            versions.remove(&oldest);
+        }
+        versions.insert(key, (Instant::now(), version));
+    }
+
+    fn recent(&self, identity: &Identity) -> Option<String> {
+        let key = crate::util::sha256(identity.id.as_bytes());
+        let versions = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let (time, version) = versions.get(&key)?;
+        (time.elapsed() < Duration::from_secs(300)).then(|| version.clone())
+    }
+}
+
+#[derive(Default, Serialize)]
+struct Stages {
+    discovery: AtomicU64,
+    list_tools: AtomicU64,
+    auth_ok: AtomicU64,
+    auth_denied: AtomicU64,
+    auth_error: AtomicU64,
+    dispatch: AtomicU64,
+    receipt_success: AtomicU64,
 }
 
 // Admission is always a non-waiting try, so one mutex makes slot allocation,
 // metadata and release a single consistent state transition. Never hold it
 // across authentication, body parsing, dispatch, logging or an await.
 struct Admission {
+    started_at: u64,
+    stages: Stages,
     limit: usize,
     state: Mutex<AdmissionState>,
 }
@@ -136,6 +195,8 @@ impl Admission {
     fn new(limit: usize) -> Self {
         Self {
             limit,
+            started_at: crate::util::now() as u64,
+            stages: Stages::default(),
             state: Mutex::new(AdmissionState::default()),
         }
     }
@@ -190,6 +251,8 @@ impl Admission {
         json!({
             "status": "ok",
             "version": VERSION,
+            "process_started_unix": self.started_at,
+            "stages": self.stages,
             "global_permit_limit": self.limit,
             "global_permits_in_use": state.holders.len(),
             "global_permit_refusals_total": state.refusals,
@@ -361,6 +424,7 @@ impl Server {
             origin,
             authority,
             backend,
+            versions: WorkspaceVersions::default(),
             admission: Arc::new(Admission::new(config.permit_limit)),
         })
     }
@@ -414,6 +478,14 @@ impl Server {
                 cli,
                 ..
             } => {
+                if name == "get_result" && args["mode"] == "capabilities" {
+                    // Authentication already bound this caller to the route. No
+                    // workspace selection, bootstrap, shell or journal access.
+                    return Ok(mcp::capabilities(
+                        &args,
+                        self.versions.recent(identity).as_deref(),
+                    ));
+                }
                 let workspace = match routing {
                     Routing::Single {
                         owner_id,
@@ -450,8 +522,9 @@ impl Server {
                         id
                     }
                 };
-                let payload = base64::engine::general_purpose::STANDARD
-                    .encode(serde_json::to_vec(&json!({"name":name,"arguments":args}))?);
+                let payload = base64::engine::general_purpose::STANDARD.encode(serde_json::to_vec(
+                    &json!({"name":name,"arguments":args,"include_version":true}),
+                )?);
                 // Only a validated path and the standard base64 alphabet enter the shell.
                 // User commands are data inside the payload; the OAuth token is never included.
                 let prefix = bootstrap
@@ -467,9 +540,17 @@ impl Server {
                     json!({"workspace":workspace,"command":command,"timeout_ms":60000}),
                 )?;
                 let body = upstream_body(&response);
-                let output=body["output"].as_str().context("Coder did not return command output; recover using get_result with the original request_id")?;
-                let value: Value=serde_json::from_str(output).context("Incomplete workspace response; recover using get_result with the original request_id")?;
-                ensure!(value.is_object(), "Unexpected workspace response");
+                let output = body["output"].as_str().context(
+                    "Coder did not return command output; recover using get_result with the original request_id",
+                )?;
+                let mut value: Value = serde_json::from_str(output).context(
+                    "Incomplete workspace response; recover using get_result with the original request_id",
+                )?;
+                let object = value
+                    .as_object_mut()
+                    .context("Unexpected workspace response")?;
+                self.versions
+                    .observe(identity, object.remove("_workspace_version"));
                 Ok(value)
             }
         }
@@ -721,6 +802,7 @@ async fn handle(State(server): State<Arc<Server>>, request: Request) -> Response
         .filter(|s| !s.is_empty() && s.len() <= 8192)
         .map(str::to_owned)
     else {
+        server.admission.stages.auth_denied.fetch_add(1, Relaxed);
         return unauthorized(&server);
     };
     let permit = match server.admission.try_acquire() {
@@ -731,9 +813,16 @@ async fn handle(State(server): State<Arc<Server>>, request: Request) -> Response
     let auth_token = bearer.clone();
     let auth = tokio::task::spawn_blocking(move || {
         let result = auth_server.authorized(&auth_token);
-        if let Ok(Some(identity)) = &result {
-            permit.authenticated(identity);
+        let stages = &auth_server.admission.stages;
+        match &result {
+            Ok(Some(identity)) => {
+                permit.authenticated(identity);
+                &stages.auth_ok
+            }
+            Ok(None) => &stages.auth_denied,
+            Err(_) => &stages.auth_error,
         }
+        .fetch_add(1, Relaxed);
         (permit, result)
     })
     .await;
@@ -834,6 +923,7 @@ async fn handle(State(server): State<Arc<Server>>, request: Request) -> Response
     }
     let result = match method {
         "initialize" if version != "2026-07-28" => {
+            server.admission.stages.discovery.fetch_add(1, Relaxed);
             let requested = request["params"]["protocolVersion"]
                 .as_str()
                 .unwrap_or("2025-06-18");
@@ -845,10 +935,14 @@ async fn handle(State(server): State<Arc<Server>>, request: Request) -> Response
             json!({"protocolVersion":negotiated,"capabilities":{"tools":{}},"serverInfo":mcp::info(),"instructions":mcp::INSTRUCTIONS})
         }
         "server/discover" => {
+            server.admission.stages.discovery.fetch_add(1, Relaxed);
             json!({"resultType":"complete","supportedVersions":mcp::VERSIONS,"capabilities":{"tools":{}},"_meta":{"io.modelcontextprotocol/serverInfo":mcp::info()},"instructions":mcp::INSTRUCTIONS,"ttlMs":300000})
         }
         "ping" => json!({}),
-        "tools/list" => json!({"resultType":"complete","tools":mcp::tools()}),
+        "tools/list" => {
+            server.admission.stages.list_tools.fetch_add(1, Relaxed);
+            json!({"resultType":"complete","tools":mcp::tools()})
+        }
         "tools/call" => {
             let Some(name) = request["params"]["name"].as_str().map(str::to_owned) else {
                 return error(StatusCode::OK, id, -32602, "Tool name required");
@@ -878,7 +972,19 @@ async fn handle(State(server): State<Arc<Server>>, request: Request) -> Response
             // release capacity while the upstream call is still in flight.
             match tokio::task::spawn_blocking(move || {
                 let _permit = permit;
-                call_server.call(&bearer, &identity, &name, args)
+                // Count here even if the HTTP client drops the response.
+                let stages = &call_server.admission.stages;
+                stages.dispatch.fetch_add(1, Relaxed);
+                let reply = call_server.call(&bearer, &identity, &name, args)?;
+                if reply["isError"] != true
+                    && !matches!(
+                        reply["status"].as_str(),
+                        Some("error" | "unknown" | "queued" | "running")
+                    )
+                {
+                    stages.receipt_success.fetch_add(1, Relaxed);
+                }
+                Ok::<_, anyhow::Error>(reply)
             })
             .await
             {
@@ -1105,7 +1211,9 @@ mod tests {
             assert_eq!(before["global_permit_limit"], 2);
             assert_eq!(before["global_permits_in_use"], 2);
             assert_eq!(before["global_permit_refusals_total"], 0);
-            assert_eq!(before.as_object().unwrap().len(), 5);
+            assert_eq!(before.as_object().unwrap().len(), 7);
+            assert!(before["process_started_unix"].is_u64());
+            assert_eq!(before["stages"], json!(Stages::default()));
             for count in 1..=2 {
                 let response = app
                     .clone()
@@ -1129,6 +1237,7 @@ mod tests {
                 assert!(!body.to_string().contains(TEST_ID));
                 let health = test_health(&app).await;
                 assert_eq!(health["global_permit_refusals_total"], count);
+                assert_eq!(health["stages"], before["stages"]);
                 assert_eq!(health["global_permits_in_use"], 2);
                 assert!(!health.to_string().contains(TEST_ID));
             }
@@ -1151,6 +1260,49 @@ mod tests {
             }
             let health = test_health(&app).await;
             assert_eq!(health["global_permit_refusals_total"], 2);
+        });
+    }
+
+    #[test]
+    fn upstream_auth_timeout_never_reaches_dispatch() {
+        use tower::ServiceExt;
+        // The local TCP listener accepts a connection but sends no MCP response.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = Arc::new(Server {
+            origin: "http://localhost".into(),
+            authority: "localhost".into(),
+            versions: WorkspaceVersions::default(),
+            admission: Arc::new(Admission::new(1)),
+            backend: Backend::Coder {
+                client: Client::builder()
+                    .no_proxy()
+                    .timeout(Duration::from_millis(150))
+                    .build()
+                    .unwrap(),
+                upstream: format!("http://{}", listener.local_addr().unwrap()),
+                routing: Routing::Single {
+                    owner_id: TEST_ID.into(),
+                    workspace: "owner/workspace".into(),
+                },
+                bootstrap: None,
+                cli: default_cli(),
+            },
+        });
+        let app = router(server.clone());
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let response = app
+                .clone()
+                .oneshot(test_request(TEST_BEARER, "tools/list", json!({})))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+            let health = test_health(&app).await;
+            assert_eq!(health["stages"]["auth_error"], 1);
+            assert_eq!(health["stages"]["auth_denied"], 0);
+            assert_eq!(health["stages"]["list_tools"], 0);
+            assert_eq!(health["stages"]["dispatch"], 0);
+            assert_eq!(health["stages"]["receipt_success"], 0);
+            assert_eq!(health["global_permits_in_use"], 0);
         });
     }
 
@@ -1244,8 +1396,11 @@ mod tests {
                             .unwrap(),
                     )
                     .unwrap();
-                    assert_eq!(decoded, json!({"name":"exec_command","arguments":expected}));
-                    json!({"output":json!({"request_id":"bridge-test","status":"done","exit_code":7,"output":"verbatim result"}).to_string(),"exit_code":0})
+                    assert_eq!(
+                        decoded,
+                        json!({"name":"exec_command","arguments":expected,"include_version":true})
+                    );
+                    json!({"output":json!({"_workspace_version":"0.4.1","request_id":"bridge-test","status":"done","exit_code":7,"output":"verbatim result"}).to_string(),"exit_code":0})
                 };
                 // Coder tools actually return JSON inside a text content block.
                 let result=json!({"jsonrpc":"2.0","id":rpc["id"],"result":{"content":[{"type":"text","text":body.to_string()}],"isError":false}}).to_string();
@@ -1255,6 +1410,7 @@ mod tests {
         let server = Server {
             origin: "https://coder.example.com".into(),
             authority: "coder.example.com".into(),
+            versions: WorkspaceVersions::default(),
             admission: Arc::new(Admission::new(1)),
             backend: Backend::Coder {
                 client: Client::builder()
@@ -1301,6 +1457,29 @@ mod tests {
             .unwrap();
         assert_eq!(result["exit_code"], 7);
         assert_eq!(result["output"], "verbatim result");
+        assert!(result.get("_workspace_version").is_none());
+        // No mock requests remain. Any workspace command here would fail.
+        let probe = server
+            .call(
+                "test-bearer-only-for-coder",
+                &identity,
+                "get_result",
+                json!({"mode":"capabilities"}),
+            )
+            .unwrap();
+        assert_eq!(probe, mcp::capabilities(&json!({}), Some("0.4.1")));
+        assert!(
+            server
+                .versions
+                .recent(&Identity {
+                    id: "other-owner".into()
+                })
+                .is_none()
+        );
+        for invalid in [Some(json!("path/to/private")), Some(json!("1.2.3.4")), None] {
+            server.versions.observe(&identity, invalid);
+            assert_eq!(server.versions.recent(&identity), None);
+        }
         mock.join().unwrap();
     }
     #[test]
@@ -1394,6 +1573,7 @@ mod tests {
         let server = Server {
             origin: "https://coder.example.com".into(),
             authority: "coder.example.com".into(),
+            versions: WorkspaceVersions::default(),
             admission: Arc::new(Admission::new(default_permit_limit())),
             backend: Backend::Coder {
                 client: Client::builder()

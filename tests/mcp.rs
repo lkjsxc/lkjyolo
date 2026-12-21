@@ -232,3 +232,156 @@ async fn missing_accept_header_explains_itself_instead_of_an_empty_406() {
             .contains("text/event-stream")
     );
 }
+
+#[test]
+fn write_stdin_wait_schema_matches_validation_and_cli() {
+    use clap::Parser;
+    use lkjyolo::cli::Cli;
+    let inventory = mcp::contract(&mcp::tools());
+    let props = &inventory["inventory"]["tools"]["write_stdin"]["properties"];
+    assert!(props.get("yield_time_ms").is_none());
+    assert_eq!(props["wait_seconds"]["default"], 0);
+    let waits = props["wait_seconds"]["enum"].as_array().unwrap();
+    for seconds in 0..=41 {
+        let expected = seconds == 0 || (15..=35).contains(&seconds);
+        assert_eq!(waits.contains(&json!(seconds)), expected);
+        for chars in ["", "x"] {
+            let args = json!({"session_id":"red-fox","chars":chars,"wait_seconds":seconds});
+            assert_eq!(
+                mcp::validate("write_stdin", &args).is_ok(),
+                expected && (seconds == 0 || chars.is_empty())
+            );
+        }
+        assert_eq!(
+            Cli::try_parse_from([
+                "lkjyolo",
+                "wait",
+                "--seconds",
+                &seconds.to_string(),
+                "red-fox"
+            ])
+            .is_ok(),
+            expected
+        );
+    }
+    assert!(Cli::try_parse_from(["lkjyolo", "poll", "red-fox"]).is_ok());
+}
+
+#[test]
+fn capability_mode_cannot_fall_through_to_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("unused");
+    for invalid in [
+        json!({"mode":null}),
+        json!({"mode":"other"}),
+        json!({"mode":"capabilities","limit":20}),
+        json!({"mode":"capabilities","request_id":"private"}),
+        json!({"mode":"capabilities","expected_fingerprint":null}),
+        json!({"mode":"capabilities","expected_fingerprint":"A".repeat(64)}),
+        json!({"expected_fingerprint":"0".repeat(64)}),
+    ] {
+        assert!(mcp::call(&state, "get_result", invalid).is_err());
+    }
+    let probe = mcp::call(&state, "get_result", json!({"mode":"capabilities"})).unwrap();
+    assert_eq!(probe["compatibility"], "unchecked");
+    assert!(!state.exists());
+}
+
+#[test]
+fn authenticated_discovery_distinguishes_missing_filtered_and_stale_offers() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = gateway::router(server(&dir));
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let health = || async {
+            decode(
+                app.clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri("/lkjyolo/healthz")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap(),
+            )
+            .await
+        };
+        let call = |method, params| {
+            app.clone()
+                .oneshot(request(rpc(method, params), Some(TOKEN)))
+        };
+        let before = health().await;
+        assert!(before["process_started_unix"].as_u64().unwrap() > 0);
+        // Missing binding is visible only to the host. No discovery reached this server.
+        let unbound = mcp::contract(&json!([]));
+        assert!(
+            unbound["inventory"]["tools"]
+                .as_object()
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(before["stages"]["auth_ok"], 0);
+        let probe = json!({"name":"get_result","arguments":{"mode":"capabilities"}});
+        let denied = app
+            .clone()
+            .oneshot(request(rpc("tools/call", probe.clone()), Some("wrong")))
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(health().await["stages"]["dispatch"], 0);
+
+        call("server/discover", json!({})).await.unwrap();
+        let list = decode(call("tools/list", json!({})).await.unwrap()).await;
+        let tools = &list["result"]["tools"];
+        let current = mcp::contract(tools);
+        assert_eq!(
+            current["inventory"]["protocol_versions"],
+            json!(mcp::VERSIONS)
+        );
+        assert_eq!(current["inventory"]["tools"].as_object().unwrap().len(), 6);
+        let mut reordered = tools.clone();
+        reordered[0]["inputSchema"]["properties"]["cmd"]["description"] = json!("new wording");
+        reordered.as_array_mut().unwrap().reverse();
+        assert_eq!(mcp::contract(&reordered), current);
+        let mut filtered = tools.clone();
+        filtered
+            .as_array_mut()
+            .unwrap()
+            .retain(|t| t["name"] != "list_sessions");
+        let mut stale = tools.clone();
+        stale[0]["inputSchema"]["required"] = json!(["cmd", "request_id"]);
+        let mut obsolete_wait = tools.clone();
+        obsolete_wait[1]["inputSchema"]["properties"]["wait_seconds"] =
+            json!({"type":"integer","minimum":0,"maximum":35});
+        for (offered, expected) in [
+            (tools, "match"),
+            (&filtered, "mismatch"),
+            (&stale, "mismatch"),
+            (&obsolete_wait, "mismatch"),
+        ] {
+            let mut params = probe.clone();
+            params["arguments"]["expected_fingerprint"] =
+                mcp::contract(offered)["fingerprint"].clone();
+            let result = decode(call("tools/call", params).await.unwrap()).await;
+            assert_eq!(
+                result["result"]["structuredContent"],
+                json!({
+                    "fingerprint":current["fingerprint"],"compatibility":expected,
+                    "server_version":lkjyolo::VERSION,"workspace_version":lkjyolo::VERSION
+                })
+            );
+        }
+        assert!(!dir.path().join("state").exists());
+        let after = health().await;
+        assert_eq!(
+            after["process_started_unix"],
+            before["process_started_unix"]
+        );
+        assert_eq!(
+            after["stages"],
+            json!({"auth_ok":6,"auth_denied":1,"auth_error":0,
+            "discovery":1,"list_tools":1,"dispatch":4,"receipt_success":4})
+        );
+        assert!(!after.to_string().contains(TOKEN));
+    });
+}
