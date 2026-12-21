@@ -107,7 +107,7 @@ Coder の output の中から別の JSON を取り出す必要はありません
 インターリーブ順序は保証しません。`duration_ms` は起動からの単調時計による経過時間で、
 子孫が pipe を保持する場合はその出力の完了まで含みます。
 
-`max_output_tokens` は 1 token = 4 bytes の概算予算で、半分ずつ各ストリームに割り当てます。
+`max_output_tokens` は 1 token = 4 bytes の概算予算で、各ストリームに半分を確保し、未使用分をもう一方に回します。
 保存された出力は先頭 1 MiB / stream までで、超過分は破棄して `*_capture_truncated=true` と
 `*_ref.total_bytes` に示します。応答だけで省略された部分は `*_ref.path` の `offset` から
 `end_offset` まで回収できます。poll は新しく保存された部分を返すため、前回応答の省略部分は

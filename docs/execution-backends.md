@@ -96,7 +96,8 @@ and `signal`, monotonic `duration_ms`, `finished`, `timed_out`, `cancelled`,
 termination has `exit_code=null` and the Linux signal number. Running jobs have
 both null. Invalid UTF-8 uses replacement text plus exact `*_base64`; saved logs
 always contain the original bytes. The text budget is four raw bytes per token,
-split equally between streams. It is an approximation, not a tokenizer count.
+with half reserved per stream. Each stream can use the other's spare bytes
+after subtracting both delivery cursors. Encoding overhead is extra.
 
 Each `*_ref` contains `path`, `offset` immediately after displayed bytes,
 `end_offset` for the retained snapshot, `total_bytes` observed so far and

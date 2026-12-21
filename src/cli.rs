@@ -24,6 +24,7 @@ pub struct RequestOptions {
     pub request_id: Option<String>,
     #[arg(long, default_value_t=45, value_parser=clap::value_parser!(u64).range(0..=45))]
     pub client_wait: u64,
+    /// Native pipes share four raw bytes per token, reserving half each and lending unused bytes
     #[arg(long, default_value_t=4000, value_parser=clap::value_parser!(u32).range(1..=32768))]
     pub max_output_tokens: u32,
 }

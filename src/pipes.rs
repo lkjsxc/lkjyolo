@@ -491,6 +491,18 @@ pub fn run(
     Ok(())
 }
 
+// Reserve half for each pending stream and lend only the unused portion.
+// Counts are retained raw bytes, before UTF-8 replacement or base64 encoding.
+fn display_lengths(stored: [u64; 2], offsets: [u64; 2], tokens: u64) -> [u64; 2] {
+    let half = tokens.clamp(1, 32768) * 2;
+    let out = stored[0].saturating_sub(offsets[0]);
+    let err = stored[1].saturating_sub(offsets[1]);
+    [
+        out.min(half + half.saturating_sub(err)),
+        err.min(half + half.saturating_sub(out)),
+    ]
+}
+
 fn snapshot(state: &Path, job: &Job, offsets: [u64; 2], tokens: u64) -> Result<Value> {
     let lost = !job.finished && !alive(job);
     let mut body = json!({"stream_mode":"pipes","stdout":"","stderr":"",
@@ -509,15 +521,14 @@ fn snapshot(state: &Path, job: &Job, offsets: [u64; 2], tokens: u64) -> Result<V
     if let Some(e) = &job.capture_error {
         body["capture_error"] = json!(e);
     }
-    let budget = tokens.clamp(1, 32768) * 4 / 2;
+    let lengths = display_lengths(job.stored, offsets, tokens);
     for (i, name) in ["stdout", "stderr"].iter().enumerate() {
         let offset = offsets[i].min(job.stored[i]);
         let mut data = Vec::new();
         if !job.logs_expired {
             let mut file = File::open(path(state, &job.session_id, i))?;
             file.seek(SeekFrom::Start(offset))?;
-            file.take(budget.min(job.stored[i] - offset))
-                .read_to_end(&mut data)?;
+            file.take(lengths[i]).read_to_end(&mut data)?;
         }
         let next = offset + data.len() as u64;
         let capture_truncated = job.total[i] > job.stored[i];
@@ -706,6 +717,90 @@ mod tests {
             assert_eq!(r["total_bytes"], 2097152);
             let bytes = fs::read(r["path"].as_str().unwrap()).unwrap();
             assert_eq!(bytes, vec![0; STREAM_CAP as usize]);
+        }
+    }
+
+    #[test]
+    fn transferable_budget_replay() {
+        // Matched synthetic truncated pairs, including one-byte skews at the cap.
+        let mut old_bytes = 0;
+        let mut new_bytes = 0;
+        let mut fits = 0;
+        let mut pairs = 0;
+        for tokens in [1, 64, 1024, 4096, 32768] {
+            let half = tokens * 2;
+            for busy in [half + 1, half * 3 / 2, half * 2, half * 2 + 1, STREAM_CAP] {
+                for quiet in [0, 1, half / 2, half, half + 1] {
+                    for pending in [[busy, quiet], [quiet, busy]] {
+                        let delivered = display_lengths(pending, [0, 0], tokens);
+                        let old = pending.map(|n| n.min(half));
+                        for i in 0..2 {
+                            assert!((old[i]..=pending[i]).contains(&delivered[i]));
+                        }
+                        assert_eq!(delivered[0] + delivered[1], (busy + quiet).min(2 * half));
+                        pairs += 1;
+                        old_bytes += old[0] + old[1];
+                        new_bytes += delivered[0] + delivered[1];
+                        fits += u64::from(delivered == pending);
+                    }
+                }
+            }
+        }
+        println!("pairs={pairs} fits={fits} old_bytes={old_bytes} new_bytes={new_bytes}");
+    }
+
+    #[test]
+    fn lending_uses_pending_bytes_and_replay_keeps_first_receipt() {
+        let dir = fixture();
+        let args = json!({"cmd":"printf abcdef; printf 123456 >&2","yield_time_ms":10000,"max_output_tokens":1});
+        let (first, j) = execute(dir.path(), args.clone());
+        let job = jobs(&j).unwrap().remove(0);
+        assert_eq!(first["stdout"], "ab");
+        assert_eq!(first["stderr"], "12");
+        for (offsets, expected) in [
+            ([1, 6], ["bcde", ""]),
+            ([6, 1], ["", "2345"]),
+            ([2, 5], ["cde", "6"]),
+        ] {
+            j.db.execute(
+                "UPDATE pipe_sessions SET stdout_offset=?,stderr_offset=?",
+                offsets,
+            )
+            .unwrap();
+            let poll = json!({"session_id":job.session_id,"max_output_tokens":1});
+            let id = format!("poll-{}", offsets[0]);
+            let row = j.prepare(&id, "write_stdin", &poll).unwrap();
+            run(dir.path(), &j, &row, &poll, &mut false).unwrap();
+            let body = crate::mcp::flatten(j.get(&id).unwrap().receipt().unwrap());
+            for (i, name) in ["stdout", "stderr"].iter().enumerate() {
+                assert_eq!(body[*name], expected[i]);
+                let reference = &body[format!("{name}_ref")];
+                assert_eq!(reference["offset"], offsets[i] + expected[i].len() as u64);
+                assert_eq!(reference["end_offset"], 6);
+            }
+        }
+        let replay = j
+            .prepare("test", "exec_command", &args)
+            .unwrap()
+            .receipt()
+            .unwrap();
+        assert_eq!(crate::runtime::result_body(&replay["result"]), first);
+    }
+
+    #[test]
+    fn one_token_lends_to_either_stream_at_utf8_boundary() {
+        for (name, redirect) in [("stdout", ""), ("stderr", " >&2")] {
+            let dir = fixture();
+            let (body, _) = execute(
+                dir.path(),
+                json!({"cmd":format!("printf abc日{redirect}"),"yield_time_ms":10000,"max_output_tokens":1}),
+            );
+            assert_eq!(body[format!("{name}_encoding_loss")], true);
+            assert_eq!(body[format!("{name}_base64")], "YWJj5g==");
+            let reference = &body[format!("{name}_ref")];
+            assert_eq!(reference["offset"], 4);
+            assert_eq!(reference["end_offset"], 6);
+            assert_eq!(body[format!("{name}_capture_truncated")], false);
         }
     }
 
@@ -1159,7 +1254,7 @@ mod tests {
         let dir = fixture();
         let (first, j) = execute(
             dir.path(),
-            json!({"cmd":"printf retained", "yield_time_ms":10000}),
+            json!({"cmd":"printf retained", "yield_time_ms":10000, "max_output_tokens":1}),
         );
         let mut job = jobs(&j).unwrap().remove(0);
         job.started_at = now() - RETENTION - 1.0;
@@ -1167,7 +1262,11 @@ mod tests {
         admit(dir.path(), &j).unwrap();
         let job = get(&j, &job.session_id).unwrap();
         let expired = snapshot(dir.path(), &job, [0, 0], 100).unwrap();
+        assert_eq!(first["stdout"], "reta");
         assert_eq!(expired["stdout_ref"]["available"], false);
+        assert_eq!(expired["stdout_ref"]["offset"], 0);
+        assert_eq!(expired["stdout_ref"]["end_offset"], 8);
+        assert_eq!(expired["stdout_truncated"], true);
         assert_eq!(expired["capture_status"], "expired");
         assert!(!path(dir.path(), &job.session_id, 0).exists());
         let saved = j.get("test").unwrap().receipt().unwrap();

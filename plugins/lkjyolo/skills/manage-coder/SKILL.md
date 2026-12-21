@@ -92,6 +92,8 @@ number. `duration_ms` is elapsed command time. `truncated` and per-stream
 `*_truncated` flags indicate omissions. `stdout_ref` / `stderr_ref` give raw log
 paths and continuation byte offsets. Read from `offset` to `end_offset` with
 `read_file`; future polls return new output, so recover earlier omissions via refs.
+Native calls share four raw bytes per `max_output_tokens` unit. Each stream gets
+half plus any unused bytes from the other stream on this call.
 Capture retains the first 1 MiB per stream; `*_capture_truncated` reports bytes
 permanently discarded beyond that cap. Invalid UTF-8 includes exact `*_base64`.
 Logs expire after seven days or earlier under the native 4 GiB store limit;
