@@ -7,11 +7,13 @@ JSONL command. The six MCP tools and their contract are unchanged.
 ## Run locally
 
 Use the same process for the manifest, bundles and pages. Supply one or more
-trusted absolute repository roots. For example, from a regular checkout run
+trusted, canonical absolute repository roots. Every path component must be
+free of symlinks. For example, use `pwd -P` from a regular checkout to get
+the physical path even when the shell's `$PWD` contains a symlink.
 
 ```sh
 cargo build --locked --bin lkjyolo
-target/debug/lkjyolo inspect-tree --owner example --workspace local --repo demo="$PWD"
+target/debug/lkjyolo inspect-tree --owner example --workspace local --repo demo="$(pwd -P)"
 ```
 
 The process reads one JSON object per line (64 KiB maximum) and flushes one
@@ -43,9 +45,10 @@ name gives no access. A separate common directory grant is required whenever
 the shared directory lies outside the worktree. Supplying one pins that alias
 to the linked layout and that exact directory.
 
-* All grants are absolute. Each directory component is opened from a directory
-  descriptor with `O_NOFOLLOW`, starting at `/`. Metadata reads require regular
-  files. Parent components and symlinks are rejected.
+* All grants, including common directories, must use canonical absolute paths.
+  Starting at `/`, the inspector opens each component relative to a directory
+  descriptor with `O_NOFOLLOW`. It rejects parent components and symlinks.
+  Metadata reads require regular files.
 * A regular `.git` file must name `<common>/worktrees/<id>` with a
   `gitdir: ` prefix. An absolute path or a path relative to the worktree
   without parent components is allowed. Without a separate grant, the common

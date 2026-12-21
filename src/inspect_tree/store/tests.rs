@@ -3,7 +3,7 @@ use super::*;
 use std::fs;
 
 fn repo() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::inspect_tree::tests::grant_tempdir();
     fs::create_dir_all(dir.path().join("objects/pack")).unwrap();
     fs::write(dir.path().join("HEAD"), "a".repeat(40)).unwrap();
     dir

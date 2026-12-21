@@ -1,6 +1,11 @@
 use super::*;
 use std::{fs, os::unix::fs::symlink, path::Path, process::Command, sync::Barrier, thread};
 
+pub(super) fn grant_tempdir() -> tempfile::TempDir {
+    // Grants reject symlink components, including macOS's /var in TMPDIR.
+    tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap()
+}
+
 struct Repo {
     dir: tempfile::TempDir,
     repos: BTreeMap<String, PathBuf>,
@@ -40,7 +45,7 @@ fn git_bytes(dir: &Path, args: &[&str]) -> Vec<u8> {
 
 impl Repo {
     fn new(format: &str) -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = grant_tempdir();
         let root = dir.path();
         git(
             root,
@@ -502,7 +507,7 @@ fn oversized_header_and_wrong_object_type() {
 #[test]
 fn linked_worktree_requires_scoped_grants_and_rechecks_pointers() {
     let mut r = Repo::new("sha1");
-    let temp = tempfile::tempdir().unwrap();
+    let temp = grant_tempdir();
     let linked = temp.path().join("linked");
     r.git(&["worktree", "add", "-qb", "side", linked.to_str().unwrap()]);
     fs::write(linked.join("b"), b"side").unwrap();
@@ -566,7 +571,7 @@ fn linked_within_grant_and_bare_repository() {
     let common = r.dir.path().join(".git");
     r.repos.insert("repo".into(), common.clone());
     let commit = r.map(&["b"])["commit"].clone();
-    let temp = tempfile::tempdir().unwrap();
+    let temp = grant_tempdir();
     let root = temp.path();
     let private = common.join("worktrees/inner");
     fs::create_dir_all(&private).unwrap();

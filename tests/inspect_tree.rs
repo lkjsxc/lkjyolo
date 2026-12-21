@@ -47,7 +47,7 @@ fn cli_drains_long_frames_and_never_initializes_state() {
 
 #[test]
 fn cli_binds_common_directory_to_linked_repo() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
     let main = dir.path().join("main");
     let linked = dir.path().join("linked");
     std::fs::create_dir(&main).unwrap();
