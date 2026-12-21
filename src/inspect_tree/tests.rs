@@ -1,0 +1,445 @@
+use super::*;
+use std::{fs, os::unix::fs::symlink, path::Path, process::Command, sync::Barrier, thread};
+
+struct Repo {
+    dir: tempfile::TempDir,
+    repos: BTreeMap<String, PathBuf>,
+    reader: Inspector,
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .current_dir(dir)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args([
+            "-c",
+            "user.name=fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{args:?} {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap().trim().into()
+}
+
+impl Repo {
+    fn new(format: &str) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(
+            root,
+            &[
+                "init",
+                "-q",
+                "-b",
+                "main",
+                &format!("--object-format={format}"),
+            ],
+        );
+        fs::create_dir(root.join("d")).unwrap();
+        fs::write(root.join("d/a"), [0, 0xff, 0xe7, 0x8c, 0xab]).unwrap();
+        fs::write(
+            root.join("b"),
+            (0u8..=255).cycle().take(70000).collect::<Vec<_>>(),
+        )
+        .unwrap();
+        symlink("d/a", root.join("link")).unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-qm", "base"]);
+        fs::write(root.join("dirty"), b"untracked").unwrap();
+        let repos = BTreeMap::from([("repo".into(), root.to_owned())]);
+        Self {
+            dir,
+            repos,
+            reader: Inspector::new().unwrap(),
+        }
+    }
+    fn access(&self) -> Access<'_> {
+        Access {
+            owner_id: "alice",
+            workspace_id: "ws",
+            repos: &self.repos,
+        }
+    }
+    fn call(&self, r: &Value) -> Value {
+        self.reader
+            .request(&self.access(), &serde_json::to_vec(r).unwrap())
+    }
+    fn map(&self, paths: &[&str]) -> Value {
+        let m = self.call(&manifest(paths));
+        assert_eq!(m["status"], "done", "{m}");
+        m
+    }
+    fn git(&self, args: &[&str]) -> String {
+        git(self.dir.path(), args)
+    }
+    fn object(&self, oid: &str) -> PathBuf {
+        self.dir
+            .path()
+            .join(format!(".git/objects/{}/{}", &oid[..2], &oid[2..]))
+    }
+}
+
+fn manifest(paths: &[&str]) -> Value {
+    json!({"op":"manifest","request_id":"map","repo":"repo","revision":"HEAD","paths":paths})
+}
+
+fn bundle(m: &Value, spans: &[(u64, u64)]) -> Value {
+    let f = &m["files"][0];
+    let ranges: Vec<_> = spans.iter().map(|(offset,length)| {
+        json!({"path":f["path"],"oid":f["oid"],"offset":offset,"length":length})
+    }).collect();
+    json!({"op":"bundle","request_id":"read","snapshot":m["snapshot"],"tree":m["tree"],"ranges":ranges})
+}
+
+#[test]
+fn normalized_paths_modes_and_schema() {
+    let r = Repo::new("sha1");
+    let commit = r.git(&["rev-parse", "HEAD"]);
+    r.git(&[
+        "update-index",
+        "--add",
+        "--cacheinfo",
+        &format!("160000,{commit},sub"),
+    ]);
+    r.git(&["commit", "-qm", "gitlink"]);
+    let m = r.map(&["d/a", "b"]);
+    let sorted = r.map(&["b", "d/a"]);
+    assert_eq!(m["files"], sorted["files"]);
+    {
+        let snapshots = r.reader.cache.lock().unwrap();
+        assert_eq!(snapshots.0[0].digest, snapshots.0[1].digest);
+    }
+    assert_ne!(m["snapshot"], sorted["snapshot"]);
+    assert_eq!(m["files"][0]["path"], "b");
+    assert_eq!(m["files"][1]["sha256"], sha256(&[0, 255, 231, 140, 171]));
+    assert_eq!(m["ttl_seconds"], 300);
+    assert_eq!(m["tree"], r.git(&["rev-parse", "HEAD^{tree}"]));
+    for p in [
+        "",
+        "/b",
+        "d//a",
+        "d/./a",
+        "d/../b",
+        "../b",
+        "b/",
+        "b\0",
+        "link",
+        "link/path",
+        "sub",
+        "d",
+        &"é".repeat(129),
+    ] {
+        assert_eq!(r.call(&manifest(&[p]))["code"], "invalid", "{p}");
+    }
+    for p in [&[][..], &["b", "b"]] {
+        assert_eq!(r.call(&manifest(p))["code"], "invalid");
+    }
+    assert_eq!(r.call(&manifest(&["dirty"]))["code"], "missing");
+    assert_eq!(r.call(&manifest(&["b"; 65]))["code"], "limit");
+    for mut req in [
+        manifest(&["b"]),
+        bundle(&m, &[(0, 1)]),
+        json!({"op":"page","request_id":"read","cursor":"x"}),
+    ] {
+        req["extra"] = json!(1);
+        assert_eq!(r.call(&req)["code"], "invalid");
+    }
+    let mut req = bundle(&m, &[(0, 1)]);
+    let mut array = req.clone();
+    array["ranges"][0] = json!(["b", m["files"][0]["oid"], 0, 1]);
+    assert_eq!(r.call(&array)["code"], "invalid");
+    req["ranges"][0]["extra"] = json!(1);
+    assert_eq!(r.call(&req)["code"], "invalid");
+    assert_eq!(
+        r.reader.request(&r.access(), &vec![0; INPUT + 1])["code"],
+        "limit"
+    );
+}
+
+#[test]
+fn split_bytes_bounds_and_changed() {
+    let r = Repo::new("sha1");
+    let m = r.map(&["d/a"]);
+    fs::write(r.dir.path().join("d/a"), b"new").unwrap();
+    let req = bundle(&m, &[(3, 1), (0, 2), (4, 65536), (5, 1)]);
+    let reply = r.call(&req);
+    for (item, data) in
+        reply["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip([&[140][..], &[0, 255], &[171], &[]])
+    {
+        assert_eq!(item["base64"], STANDARD.encode(data));
+    }
+    assert_eq!(reply["items"][2]["end_offset"], 5);
+    assert_eq!(reply["items"][3]["eof"], true);
+    for ranges in [&[][..], &[(6, 1)], &[(0, 0)], &[(u64::MAX, 2)]] {
+        assert_eq!(r.call(&bundle(&m, ranges))["code"], "invalid");
+    }
+    for ranges in [&[(0, 65537)][..], &[(0, 1); 17]] {
+        assert_eq!(r.call(&bundle(&m, ranges))["code"], "limit");
+    }
+    for field in ["/tree", "/ranges/0/oid"] {
+        let mut q = req.clone();
+        *q.pointer_mut(field).unwrap() = json!("0".repeat(40));
+        assert_eq!(
+            r.call(&q),
+            json!({"status":"error","code":"changed","paths":["d/a"]})
+        );
+        *q.pointer_mut(field).unwrap() = json!("A".repeat(40));
+        assert_eq!(r.call(&q)["code"], "invalid");
+    }
+    let mut outside = req;
+    outside["ranges"][0]["path"] = json!("b");
+    assert_eq!(r.call(&outside)["code"], "missing");
+}
+
+#[test]
+fn pages_replay_scopes_and_expiry() {
+    let r = Repo::new("sha1");
+    let other = Repo::new("sha1");
+    let m = r.map(&["b"]);
+    let spans: Vec<_> = (0..16).map(|i| (i, 65536)).collect();
+    let req = bundle(&m, &spans);
+    let first = r.call(&req);
+    let page = json!({"op":"page","request_id":"read","cursor":first["next_cursor"]});
+    let unavailable = json!({"status":"error","code":"unavailable"});
+    let empty = BTreeMap::new();
+    for access in [
+        Access {
+            owner_id: "bob",
+            ..r.access()
+        },
+        Access {
+            workspace_id: "other",
+            ..r.access()
+        },
+        Access {
+            repos: &empty,
+            ..r.access()
+        },
+        other.access(),
+    ] {
+        for q in [&req, &page] {
+            assert_eq!(
+                r.reader.request(&access, q.to_string().as_bytes()),
+                unavailable
+            );
+        }
+    }
+    let mut bad = page.clone();
+    bad["request_id"] = json!("other");
+    assert_eq!(r.call(&bad), unavailable);
+    bad = page.clone();
+    bad["cursor"] = json!(format!("z{}", page["cursor"].as_str().unwrap()));
+    assert_eq!(r.call(&bad), unavailable);
+    let mut result = first;
+    let mut count = 0;
+    loop {
+        assert!(result.to_string().len() <= 512 << 10);
+        let items = result["items"].as_array().unwrap();
+        assert_eq!(items.len(), 3.min(16 - count));
+        for item in items {
+            assert_eq!(item["offset"], count);
+            assert_eq!(
+                STANDARD
+                    .decode(item["base64"].as_str().unwrap())
+                    .unwrap()
+                    .len(),
+                65536
+            );
+            count += 1;
+        }
+        if result["next_cursor"].is_null() {
+            break;
+        }
+        let q = json!({"op":"page","request_id":"read","cursor":result["next_cursor"]});
+        result = r.call(&q);
+        assert_eq!(r.call(&q).to_string(), result.to_string());
+    }
+    assert_eq!(count, 16);
+    Arc::get_mut(&mut r.reader.cache.lock().unwrap().0[0])
+        .unwrap()
+        .created -= TTL;
+    for q in [req, page] {
+        assert_eq!(r.call(&q)["code"], "expired");
+    }
+}
+
+#[test]
+fn pruned_and_redirected_objects_never_fall_back() {
+    let r = Repo::new("sha1");
+    let m = r.map(&["d/a"]);
+    let req = bundle(&m, &[(0, 5)]);
+    let oid = m["files"][0]["oid"].as_str().unwrap();
+    let alternate = Repo::new("sha1");
+    let other = alternate.dir.path().join(".git/objects");
+    fs::write(
+        r.dir.path().join(".git/objects/info/alternates"),
+        other.to_str().unwrap(),
+    )
+    .unwrap();
+    r.git(&["replace", oid, &r.git(&["rev-parse", "HEAD:b"])]);
+    assert_eq!(r.call(&req)["items"][0]["size"], 5);
+    fs::remove_file(r.object(oid)).unwrap();
+    assert_eq!(r.call(&req)["code"], "missing");
+    assert_eq!(r.call(&manifest(&["d/a"]))["code"], "missing");
+    symlink(alternate.object(oid), r.object(oid)).unwrap();
+    assert_eq!(r.call(&req)["code"], "unavailable");
+    fs::remove_file(r.object(oid)).unwrap();
+    fs::copy(r.object(&r.git(&["rev-parse", "HEAD:b"])), r.object(oid)).unwrap();
+    assert_eq!(r.call(&manifest(&["d/a"]))["code"], "unavailable");
+}
+
+#[test]
+fn packed_ancestors_sha1_and_sha256() {
+    for format in ["sha1", "sha256"] {
+        let r = Repo::new(format);
+        let old = r.map(&["b"]);
+        let mut bytes = fs::read(r.dir.path().join("b")).unwrap();
+        bytes[123] = 0;
+        fs::write(r.dir.path().join("b"), bytes).unwrap();
+        r.git(&["commit", "-qam", "next"]);
+        let new = r.map(&["b"]);
+        let head = new["commit"].as_str().unwrap();
+        let parent = old["commit"].as_str().unwrap();
+        r.git(&["gc", "--prune=now"]);
+        assert_eq!(r.map(&["b"])["files"], new["files"]);
+        let mut req = manifest(&["b"]);
+        req["revision"] = json!(parent);
+        assert_eq!(r.call(&req)["files"], old["files"]);
+        assert_eq!(
+            r.call(&bundle(&old, &[(123, 1)]))["items"][0]["base64"],
+            "ew=="
+        );
+        r.git(&["update-ref", "refs/heads/main", parent]);
+        req["revision"] = json!(head);
+        assert_eq!(r.call(&req)["code"], "unavailable");
+        for rev in [
+            "main",
+            "HEAD~1",
+            "--help",
+            &parent[..8],
+            &parent.to_uppercase(),
+        ] {
+            req["revision"] = json!(rev);
+            assert_eq!(r.call(&req)["code"], "invalid");
+        }
+    }
+}
+
+#[test]
+fn object_and_expansion_caps() {
+    let r = Repo::new("sha1");
+    let data = vec![1; MAX_BLOB + 1];
+    fs::write(r.dir.path().join("over"), &data).unwrap();
+    let paths = ["a1", "a2", "a3", "a4", "a5"];
+    for name in paths {
+        fs::write(r.dir.path().join(name), &data[..MAX_BLOB]).unwrap();
+    }
+    r.git(&["add", "."]);
+    r.git(&["commit", "-qm", "large"]);
+    assert_eq!(r.call(&manifest(&["over"]))["code"], "limit");
+    assert_eq!(r.call(&manifest(&paths))["code"], "limit");
+    assert_eq!(r.map(&paths[..4])["files"][0]["size"], MAX_BLOB);
+}
+
+#[test]
+fn owner_count_bytes_and_global_eviction() {
+    let r = Repo::new("sha1");
+    let first = r.map(&["b"]);
+    for _ in 1..16 {
+        r.map(&["b"]);
+    }
+    let q = bundle(&first, &[(0, 1)]);
+    assert_eq!(r.call(&q)["status"], "done");
+    r.map(&["b"]);
+    assert_eq!(r.call(&q)["code"], "unavailable");
+    let mut cache = r.reader.cache.lock().unwrap();
+    let mut fixture = cache.0.pop_back().unwrap();
+    cache.0.clear();
+    // Simulate maximum-sized cache charges without allocating 128 MiB.
+    Arc::get_mut(&mut fixture).unwrap().charge = 16 << 20;
+    for _ in 0..3 {
+        cache.insert(fixture.clone());
+    }
+    assert_eq!(cache.0.len(), 2);
+    for n in 0..8 {
+        let entry = Snapshot {
+            owner: n.to_string(),
+            handle: n.to_string(),
+            workspace: "ws".into(),
+            repo: "repo".into(),
+            directory: (0, 0),
+            commit: String::new(),
+            tree: String::new(),
+            files: vec![],
+            digest: String::new(),
+            created: Instant::now(),
+            charge: 16 << 20,
+        };
+        cache.insert(Arc::new(entry));
+    }
+    assert_eq!(cache.0.len(), 8);
+    assert_eq!(cache.0[0].owner, "0");
+}
+
+#[test]
+fn six_readers_while_head_moves() {
+    let r = Repo::new("sha1");
+    let m = r.map(&["d/a"]);
+    let q = bundle(&m, &[(0, 5)]);
+    let expected = r.call(&q);
+    assert_eq!(expected["status"], "done");
+    fs::write(r.dir.path().join("d/a"), b"changed").unwrap();
+    r.git(&["commit", "-qam", "changed"]);
+    let next = r.git(&["rev-parse", "HEAD"]);
+    let old = m["commit"].as_str().unwrap();
+    let barrier = Barrier::new(7);
+    thread::scope(|scope| {
+        for _ in 0..6 {
+            scope.spawn(|| {
+                barrier.wait();
+                for _ in 0..100 {
+                    let actual = r.call(&q);
+                    assert_eq!(actual, expected);
+                }
+            });
+        }
+        barrier.wait();
+        for oid in [old, &next].into_iter().cycle().take(10) {
+            r.git(&["update-ref", "refs/heads/main", oid]);
+        }
+    });
+    assert_ne!(r.map(&["d/a"])["tree"], m["tree"]);
+    assert_eq!(r.call(&q), expected);
+}
+
+#[test]
+fn oversized_header_and_wrong_object_type() {
+    use flate2::{Compression, write::ZlibEncoder};
+    let r = Repo::new("sha1");
+    let m = r.map(&["b"]);
+    let path = r.object(m["files"][0]["oid"].as_str().unwrap());
+    fs::remove_file(&path).unwrap();
+    for (header, code) in [
+        (&b"blob 9999999999999999999\0"[..], "limit"),
+        (b"blob 1\0ab", "unavailable"),
+        (b"tree 1\0x", "unavailable"),
+    ] {
+        let mut writer = ZlibEncoder::new(fs::File::create(&path).unwrap(), Compression::fast());
+        writer.write_all(header).unwrap();
+        writer.finish().unwrap();
+        assert_eq!(r.call(&manifest(&["b"]))["code"], code);
+    }
+}

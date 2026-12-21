@@ -38,6 +38,15 @@ pub struct SessionOptions {
 
 #[derive(Subcommand, Debug)]
 pub enum Action {
+    /// Offline JSONL reads of committed Git objects. Uncommitted edits are excluded.
+    InspectTree {
+        #[arg(long)]
+        owner: String,
+        #[arg(long)]
+        workspace: String,
+        #[arg(long, required = true, value_name = "NAME=/absolute/path")]
+        repo: Vec<String>,
+    },
     /// Serve the six-tool authenticated Streamable HTTP MCP
     Serve {
         #[arg(long)]
@@ -184,9 +193,18 @@ pub fn dispatch(cli: Cli) -> Result<Option<Value>> {
         crate::gateway::serve(serde_json::from_slice(&fs::read(config)?)?)?;
         return Ok(None);
     }
+    if let Action::InspectTree {
+        owner,
+        workspace,
+        repo,
+    } = &cli.action
+    {
+        crate::inspect_tree::serve(owner, workspace, repo)?;
+        return Ok(None);
+    }
     let state = absolute(&cli.state.unwrap_or(home()?.join(".local/state/lkjyolo")))?;
     let value = match cli.action {
-        Action::Serve { .. } => unreachable!(),
+        Action::Serve { .. } | Action::InspectTree { .. } => unreachable!(),
         Action::McpCall { json_base64 } => {
             use base64::Engine as _;
             ensure!(json_base64.len() <= 3 * 1024 * 1024, "Payload too large");

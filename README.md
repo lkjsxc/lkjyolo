@@ -251,6 +251,10 @@ Bearer token・引数・コマンド・本文は記録しません。公開の `
 
 ## 開発・検証
 
+[Offline Git inspection pilot](docs/inspect-tree.md) documents the local
+`inspect-tree` JSONL command. It reads only committed Git objects and excludes
+uncommitted edits. The MCP tool set is unchanged.
+
 ```sh
 cargo fmt --all --check
 cargo clippy --locked --all-targets -j 4 -- -D warnings

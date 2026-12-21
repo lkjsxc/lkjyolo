@@ -4,6 +4,7 @@ pub mod diagnostics;
 pub mod engine;
 pub mod files;
 pub mod gateway;
+pub mod inspect_tree;
 pub mod journal;
 pub mod mcp;
 pub mod package;
