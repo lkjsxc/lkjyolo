@@ -130,7 +130,7 @@ fn normalized_paths_modes_and_schema() {
     let sorted = r.map(&["b", "d/a"]);
     assert_eq!(m["files"], sorted["files"]);
     {
-        let snapshots = r.reader.cache.lock().unwrap();
+        let snapshots = r.reader.core.cache.lock().unwrap();
         assert_eq!(snapshots.0[0].digest, snapshots.0[1].digest);
     }
     assert_ne!(m["snapshot"], sorted["snapshot"]);
@@ -293,7 +293,7 @@ fn pages_replay_scopes_and_expiry() {
         assert_eq!(r.call(&q).to_string(), result.to_string());
     }
     assert_eq!(count, 16);
-    Arc::get_mut(&mut r.reader.cache.lock().unwrap().0[0])
+    Arc::get_mut(&mut r.reader.core.cache.lock().unwrap().0[0])
         .unwrap()
         .created -= TTL;
     for q in [req, page] {
@@ -409,7 +409,7 @@ fn owner_count_bytes_and_global_isolation() {
     assert_eq!(r.call(&q)["status"], "done");
     r.map(&["b"]);
     assert_eq!(r.call(&q)["code"], "unavailable");
-    let mut cache = r.reader.cache.lock().unwrap();
+    let mut cache = r.reader.core.cache.lock().unwrap();
     let mut fixture = cache.0.pop_back().unwrap();
     cache.0.clear();
     // Simulate maximum-sized cache charges without allocating 128 MiB.
@@ -450,7 +450,7 @@ fn owner_count_bytes_and_global_isolation() {
     retained["snapshot"] = json!(handle);
     assert_eq!(r.call(&retained)["status"], "done");
     r.map(&["b"]);
-    let cache = r.reader.cache.lock().unwrap();
+    let cache = r.reader.core.cache.lock().unwrap();
     assert_eq!(cache.0.iter().filter(|s| s.owner != "alice").count(), 6);
 }
 
@@ -598,3 +598,89 @@ fn interleaved_ranges_keep_request_order() {
 }
 
 mod packs;
+
+#[test]
+fn cursor_counter_never_wraps() {
+    let r = Repo::new("sha1");
+    let q = bundle(&r.map(&["b"]), &[(0, 65536); 4]);
+    let counter = &r.reader.core.counter;
+    counter.store(u64::MAX - 1, Ordering::Relaxed);
+    assert!(r.call(&q)["next_cursor"].is_string());
+    assert_eq!(r.call(&q)["code"], "limit");
+    assert_eq!(counter.load(Ordering::Relaxed), u64::MAX);
+}
+
+#[test]
+fn workspace_eviction_and_retained_bytes() {
+    let r = Repo::new("sha1");
+    let m = r.map(&["b"]);
+    let other = Access {
+        workspace_id: "other",
+        ..r.access()
+    };
+    let request = manifest(&["b"]).to_string();
+    for _ in 0..20 {
+        assert_eq!(
+            r.reader.request(&other, request.as_bytes())["status"],
+            "done"
+        );
+    }
+    assert_eq!(r.call(&bundle(&m, &[(0, 1)]))["status"], "done");
+    let cache = r.reader.core.cache.lock().unwrap();
+    assert_eq!(cache.0.len(), 17);
+    assert!(cache.0.iter().all(|s| s.charge < 8192));
+}
+
+#[test]
+fn git_multibyte_ofs_delta_matches_cat_file() {
+    let r = Repo::new("sha1");
+    let mut data = (0..2048)
+        .map(|i| sha256(format!("line {i}").as_bytes()))
+        .collect::<String>()
+        .into_bytes();
+    for i in 0..4 {
+        data[i] ^= 1;
+        fs::write(r.dir.path().join("b"), &data).unwrap();
+        r.git(&["commit", "-qam", "edit"]);
+    }
+    r.git(&[
+        "-c",
+        "repack.useDeltaBaseOffset=true",
+        "repack",
+        "-adf",
+        "--threads=1",
+    ]);
+    let idx = fs::read_dir(r.dir.path().join(".git/objects/pack"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|e| e == "idx"))
+        .unwrap();
+    let pack = fs::read(idx.with_extension("pack")).unwrap();
+    let mut store = r.access().open("repo").unwrap();
+    let mut checked = 0;
+    for line in r.git(&["verify-pack", "-v", idx.to_str().unwrap()]).lines() {
+        let fields: Vec<_> = line.split_whitespace().collect();
+        if fields.len() != 7 || fields[1] != "blob" {
+            continue;
+        }
+        let mut pos: usize = fields[4].parse().unwrap();
+        if (pack[pos] >> 4) & 7 != 6 {
+            continue;
+        }
+        while pack[pos] & 128 != 0 {
+            pos += 1;
+        }
+        if pack[pos + 1] & 128 == 0 {
+            continue;
+        }
+        let oid = fields[0];
+        assert!(!r.object(oid).exists());
+        assert_eq!(
+            store.blob(oid, MAX_BLOB).unwrap(),
+            git_bytes(r.dir.path(), &["cat-file", "blob", oid])
+        );
+        checked += 1;
+    }
+    assert!(checked > 0, "no multi-byte OFS_DELTA in Git fixture");
+}

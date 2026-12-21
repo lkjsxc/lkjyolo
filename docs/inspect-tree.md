@@ -23,7 +23,10 @@ a single trusted identity. They do not authenticate a network client.
 
 In Rust, share one `inspect_tree::Inspector` across readers and pass a fresh
 `Access` to `request` from the authenticated owner, workspace and current
-repository grants. Keep these values outside the caller's JSON. A grant allows
+repository grants. Use `request_async` from Tokio. Six dedicated blocking
+threads serve one shared inspector. A semaphore rejects excess calls with
+`limit`, and dropping a receiver leaves its permit with the running read.
+Keep these values outside the caller's JSON. A grant allows
 the repository's HEAD and its ancestors at admission. Removing the grant or
 redirecting its name to another Git directory invalidates subsequent access.
 
@@ -63,7 +66,10 @@ to the linked layout and that exact directory.
   worktree root, private directory and common directory against the snapshot.
   The operator must control repository metadata and mounts. A common directory
   can contain history shared by several worktrees, so do not use worktree
-  names alone to separate mutually untrusted histories.
+  names alone to separate mutually untrusted histories. Granting the common
+  directory gives access to the shared object history. A writer of private
+  HEAD can choose the commit. Use canonical, symlink-free paths from trusted
+  server configuration per authenticated alias, never tool arguments.
 
 ## Requests
 
@@ -118,21 +124,29 @@ file opens, object digests and authenticated cursor encryption. It bounds
 declared sizes before allocation, checks reconstructed Git IDs and limits
 metadata objects and delta instructions to 4 MiB each, delta depth to 64,
 pack indexes to 256, ancestry traversal to 16,384 entries and overall decode
-work to 256 MiB per request. A request caches each opened index descriptor
-and its dimensions. A miss or disappearing pack/index triggers at most one
+work to 256 MiB per request. A request retains up to eight index descriptors and
+uses one more transiently. At most twelve packs may be open at once across
+recursive reference deltas. Offset deltas reuse the current descriptor. A miss or disappearing pack/index triggers at most one
 new directory listing per request. An already open index remains usable
 after unlink. The 65,536-step budget counts pack directory entries, index
-probes, object lookups, packed entries and ancestry queue visits. A five-second
+probes, object lookups, packed entries and ancestry queue visits. Each pack
+probed consumes another step. Multi-pack histories may hit `limit` well
+before 16,384 ancestors. A five-second
 monotonic deadline starts when the store opens. Checks run between operations
 and cannot interrupt a blocked system call. Exhausting a budget gives `limit`.
-Provide complete local objects.
+Provide complete local objects. Unsupported layouts fail closed with
+`unavailable` or `limit`, including Git's relative worktree pointer layout
+(`worktree.useRelativePaths`), reftable refs, v1 indexes, more than 256
+packs and packed-refs over 4 MiB. A malformed index can fail any packed
+lookup that reaches it, including a lookup for an object in another pack.
 
 Each random 256-bit snapshot binds owner, workspace, repository, commit, tree
 and normalized manifest digest for 300 seconds. Opaque cursors seal the
 remaining plan against that snapshot and request ID. Cache admission charges
-logical file sizes plus metadata, with 16 snapshots or 32 MiB per owner and
-128 MiB overall. Only the requesting owner's oldest live entries may be
-evicted. Admission returns `limit` if that cannot free enough space.
+retained manifest allocations and a 4 KiB overhead allowance per entry.
+Limits are 16 snapshots per workspace within an owner, 32 MiB per owner
+and 128 MiB overall. Only the requesting owner and workspace's oldest live
+entries may be evicted. Admission returns `limit` if that cannot free enough space.
 The cache holds only manifest metadata. Each page reopens the pinned commit,
 trees and selected blobs so pruning fails explicitly even after a successful
 read. The reader extracts all ranges for a file and drops its blob before

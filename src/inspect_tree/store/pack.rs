@@ -118,7 +118,12 @@ impl Store {
                 if packs.len() == 256 {
                     return Err(Limit);
                 }
-                packs.push((id.to_owned(), previous.remove(id).flatten()));
+                let cached = if packs.len() < 8 {
+                    previous.remove(id).flatten()
+                } else {
+                    None
+                };
+                packs.push((id.to_owned(), cached));
             }
         }
         self.packs = packs;
@@ -133,16 +138,23 @@ impl Store {
                 continue;
             }
             self.tick()?;
+            // Retain only the first eight. Later probes borrow a single
+            // transient descriptor, even for a 256-index pack directory.
             if self.packs[i].1.is_none() {
                 self.packs[i].1 = self
                     .file(&format!("objects/pack/pack-{}.idx", self.packs[i].0))?
                     .map(|file| Index::open(file, (oid.len() / 2) as u64))
                     .transpose()?;
             }
-            let (id, Some(index)) = &mut self.packs[i] else {
+            let (_, Some(index)) = &mut self.packs[i] else {
                 return Ok(None);
             };
-            if let Some(pos) = index.offset(oid)? {
+            let pos = index.offset(oid)?;
+            if i >= 8 {
+                self.packs[i].1 = None;
+            }
+            if let Some(pos) = pos {
+                let id = &self.packs[i].0;
                 let path = format!("objects/pack/pack-{id}.pack");
                 return Ok(self.file(&path)?.map(|f| (f, pos)));
             }
@@ -151,6 +163,11 @@ impl Store {
     }
 
     pub(super) fn packed(&mut self, oid: &str, limit: usize, depth: u8) -> Result<Object> {
+        // REF deltas keep the current pack open while resolving the base.
+        // OFS recursion reuses its descriptor.
+        if self.open_packs >= 12 {
+            return Err(Limit);
+        }
         let mut found = self.find_pack(oid)?;
         if found.is_none() && !self.refreshed {
             self.refreshed = true;
@@ -164,7 +181,10 @@ impl Store {
         ) {
             return Err(Unavailable);
         }
-        self.entry(&mut file, pos, oid.len() / 2, limit, depth)
+        self.open_packs += 1;
+        let result = self.entry(&mut file, pos, oid.len() / 2, limit, depth);
+        self.open_packs -= 1;
+        result
     }
 
     fn entry(

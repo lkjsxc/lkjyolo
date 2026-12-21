@@ -1,5 +1,6 @@
 //! Offline immutable reads. The embedding operator supplies the authenticated
 //! identity and current grants separately from untrusted JSON lines.
+mod pool;
 mod store;
 
 use crate::{journal::validate_id, util::sha256};
@@ -178,21 +179,28 @@ impl Cache {
         self.0.retain(|v| v.created.elapsed() < TTL);
         let mut bytes = s.charge;
         let mut owner_bytes = s.charge;
+        let mut reclaimable = 0;
         let mut count = 1;
         for v in &self.0 {
             bytes += v.charge;
             if v.owner == s.owner {
                 owner_bytes += v.charge;
-                count += 1;
+                if v.workspace == s.workspace {
+                    count += 1;
+                    reclaimable += v.charge;
+                }
             }
         }
         // Check admission before evicting anything. Only this owner may
         // surrender capacity, even when another owner's entry is older.
-        if s.charge > OWNER || bytes - owner_bytes + s.charge > GLOBAL {
+        if owner_bytes - reclaimable > OWNER || bytes - reclaimable > GLOBAL {
             return Err(Limit);
         }
         self.0.retain(|v| {
-            if v.owner == s.owner && (count > 16 || owner_bytes > OWNER || bytes > GLOBAL) {
+            if v.owner == s.owner
+                && v.workspace == s.workspace
+                && (count > 16 || owner_bytes > OWNER || bytes > GLOBAL)
+            {
                 owner_bytes -= v.charge;
                 bytes -= v.charge;
                 count -= 1;
@@ -208,6 +216,11 @@ impl Cache {
 
 /// Share one instance across readers. Only admission and lookup hold the lock.
 pub struct Inspector {
+    pool: pool::Pool,
+    core: Arc<Core>,
+}
+
+struct Core {
     cache: Mutex<Cache>,
     key: LessSafeKey,
     counter: AtomicU64,
@@ -222,26 +235,51 @@ impl Inspector {
         let key = aead::UnboundKey::new(&aead::CHACHA20_POLY1305, &bytes)
             .map_err(|_| anyhow::anyhow!("Cursor key unavailable"))?;
         Ok(Self {
-            cache: Mutex::default(),
-            key: LessSafeKey::new(key),
-            counter: AtomicU64::new(0),
+            pool: pool::Pool::new()?,
+            core: Arc::new(Core {
+                cache: Mutex::default(),
+                key: LessSafeKey::new(key),
+                counter: AtomicU64::new(0),
+            }),
         })
     }
 
-    pub fn request(&self, access: &Access<'_>, line: &[u8]) -> Value {
-        self.run(access, line).unwrap_or_else(Error::response)
-    }
-
-    fn run(&self, access: &Access<'_>, line: &[u8]) -> Result<Value> {
+    fn start(
+        &self,
+        access: &Access<'_>,
+        line: &[u8],
+    ) -> Result<tokio::sync::oneshot::Receiver<Result<Value>>> {
         if line.len() > INPUT {
             return Err(Limit);
         }
-        if [access.owner_id, access.workspace_id]
-            .iter()
-            .any(|s| s.is_empty() || s.len() > 256)
-        {
-            return Err(Unavailable);
+        let permit = self.pool.reserve()?;
+        let grants = pool::Grants::copy(access)?;
+        let core = self.core.clone();
+        let line = line.to_owned();
+        self.pool
+            .dispatch(permit, move || core.run(&grants.access(), &line))
+    }
+
+    /// Blocking entry point for synchronous callers outside Tokio.
+    pub fn request(&self, access: &Access<'_>, line: &[u8]) -> Value {
+        self.start(access, line)
+            .and_then(|rx| rx.blocking_recv().unwrap_or(Err(Unavailable)))
+            .unwrap_or_else(Error::response)
+    }
+
+    pub async fn request_async(&self, access: &Access<'_>, line: &[u8]) -> Value {
+        match self.start(access, line) {
+            Ok(rx) => rx
+                .await
+                .unwrap_or(Err(Unavailable))
+                .unwrap_or_else(Error::response),
+            Err(e) => e.response(),
         }
+    }
+}
+
+impl Core {
+    fn run(&self, access: &Access<'_>, line: &[u8]) -> Result<Value> {
         let request: Request = serde_json::from_slice(line).map_err(|_| Invalid)?;
         let id = match &request {
             Request::Manifest { request_id, .. }
@@ -372,6 +410,14 @@ impl Inspector {
         SystemRandom::new()
             .fill(&mut token)
             .map_err(|_| Unavailable)?;
+        // Count retained allocations, including spare string capacity.
+        // Reserve 4 KiB for fixed fields, identity strings and allocator overhead.
+        let charge = 4096
+            + files.capacity() * size_of::<Entry>()
+            + files
+                .iter()
+                .map(|f| f.path.capacity() + f.oid.capacity() + f.sha256.capacity())
+                .sum::<usize>();
         let s = Arc::new(Snapshot {
             handle: URL_SAFE_NO_PAD.encode(token),
             owner: access.owner_id.into(),
@@ -383,8 +429,7 @@ impl Inspector {
             files,
             digest: sha256(&normalized),
             created: Instant::now(),
-            // Charge logical blob bytes even though they are never retained.
-            charge: total + normalized.len() + 4096,
+            charge,
         });
         let response = json!({"status":"done","request_id":id,"snapshot":s.handle,"tree":s.tree,"commit":s.commit,
             "ttl_seconds":TTL.as_secs(),"files":s.files});

@@ -21,6 +21,7 @@ use std::{
 pub(super) struct Store {
     dirs: Dirs,
     packs: Vec<(String, Option<pack::Index>)>,
+    open_packs: usize,
     refreshed: bool,
     packed_refs: String,
     budget: usize,
@@ -48,6 +49,7 @@ impl Store {
         let mut store = Self {
             dirs: Dirs::open(root, common)?,
             packs: Default::default(),
+            open_packs: 0,
             refreshed: false,
             packed_refs: String::new(),
             budget: 256 << 20,
