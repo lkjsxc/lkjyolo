@@ -432,10 +432,19 @@ impl Inspector {
             next,
         })
         .map_err(|_| Unavailable)?;
-        let n = self
-            .counter
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
-            .map_err(|_| Limit)?;
+        let mut n = self.counter.load(Ordering::Relaxed);
+        loop {
+            let next_n = n.checked_add(1).ok_or(Limit)?;
+            match self.counter.compare_exchange_weak(
+                n,
+                next_n,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(cur) => n = cur,
+            }
+        }
         let mut bytes = [0; 12];
         bytes[4..].copy_from_slice(&n.to_be_bytes());
         self.key
