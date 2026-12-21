@@ -56,7 +56,9 @@ fn duplicate_workers_exit_while_request_lock_is_held() {
     drop(guard);
 
     let mut owner = worker();
-    let first = runtime::collect(&state, "duplicate-worker", 1).unwrap();
+    // The winner must save a running receipt before release. Only the losing
+    // workers have a one-second exit requirement, independent of startup time.
+    let first = runtime::collect(&state, "duplicate-worker", 4).unwrap();
     assert_eq!(first["status"], "done");
     assert_eq!(first["result"]["structuredContent"]["finished"], false);
     assert!(owner.try_wait().unwrap().is_none());

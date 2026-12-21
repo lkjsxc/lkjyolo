@@ -288,7 +288,7 @@ fn capability_mode_cannot_fall_through_to_history() {
 }
 
 #[test]
-fn authenticated_discovery_distinguishes_missing_filtered_and_stale_offers() {
+fn authenticated_discovery_distinguishes_filtered_and_stale_offers() {
     let dir = tempfile::tempdir().unwrap();
     let app = gateway::router(server(&dir));
     tokio::runtime::Runtime::new().unwrap().block_on(async {
@@ -312,14 +312,6 @@ fn authenticated_discovery_distinguishes_missing_filtered_and_stale_offers() {
         };
         let before = health().await;
         assert!(before["process_started_unix"].as_u64().unwrap() > 0);
-        // Missing binding is visible only to the host. No discovery reached this server.
-        let unbound = mcp::contract(&json!([]));
-        assert!(
-            unbound["inventory"]["tools"]
-                .as_object()
-                .unwrap()
-                .is_empty()
-        );
         assert_eq!(before["stages"]["auth_ok"], 0);
         let probe = json!({"name":"get_result","arguments":{"mode":"capabilities"}});
         let denied = app

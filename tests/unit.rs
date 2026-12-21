@@ -223,6 +223,43 @@ fn json_arguments_and_result_fallback() {
 }
 
 #[test]
+fn hosted_package_rejects_absent_or_unexpected_binding() {
+    let dir = tempdir().unwrap();
+    let source = dir.path().join("plugin");
+    fs::create_dir_all(source.join(".codex-plugin")).unwrap();
+    let original = Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/lkjyolo");
+    for file in [
+        "plugin.json",
+        ".codex-plugin/plugin.json",
+        "mcp.json",
+        ".mcp.json",
+    ] {
+        fs::copy(original.join(file), source.join(file)).unwrap();
+    }
+    let output = dir.path().join("dist");
+    assert_eq!(
+        plugin_zip(&source, &output)
+            .unwrap_err()
+            .downcast_ref::<std::io::Error>()
+            .unwrap()
+            .kind(),
+        std::io::ErrorKind::NotFound
+    );
+    fs::write(
+        source.join(".app.json"),
+        r#"{"apps":{"connector":{"id":"other"}}}"#,
+    )
+    .unwrap();
+    assert!(
+        plugin_zip(&source, &output)
+            .unwrap_err()
+            .to_string()
+            .contains("Unexpected app identity")
+    );
+    assert!(!output.exists());
+}
+
+#[test]
 fn chatgpt_plugin_packaging_keeps_app_binding_without_mcp_declarations() {
     let tmp = tempdir().unwrap();
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/lkjyolo");
