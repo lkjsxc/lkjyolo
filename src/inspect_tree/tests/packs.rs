@@ -11,7 +11,7 @@ fn oid(blob: &[u8]) -> Vec<u8> {
     h.finish().as_ref().to_vec()
 }
 
-fn index(id: &[u8], pos: u64) -> Vec<u8> {
+pub(super) fn index(id: &[u8], pos: u64) -> Vec<u8> {
     let mut idx = b"\xfftOc\0\0\0\x02".to_vec();
     for i in 0..=255u8 {
         idx.extend(u32::from(i >= id[0]).to_be_bytes());
@@ -24,7 +24,7 @@ fn index(id: &[u8], pos: u64) -> Vec<u8> {
     idx
 }
 
-fn append(pack: &mut Vec<u8>, kind: u8, base: &[u8], data: &[u8]) {
+pub(super) fn append(pack: &mut Vec<u8>, kind: u8, base: &[u8], data: &[u8]) {
     assert!(data.len() < 16);
     pack.push((kind << 4) | data.len() as u8);
     pack.extend(base);
@@ -33,7 +33,7 @@ fn append(pack: &mut Vec<u8>, kind: u8, base: &[u8], data: &[u8]) {
     encoder.finish().unwrap();
 }
 
-fn header(count: u32) -> Vec<u8> {
+pub(super) fn header(count: u32) -> Vec<u8> {
     let mut pack = b"PACK\0\0\0\x02".to_vec();
     pack.extend(count.to_be_bytes());
     pack

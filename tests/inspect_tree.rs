@@ -113,3 +113,101 @@ fn cli_binds_common_directory_to_linked_repo() {
         }
     }
 }
+
+#[test]
+fn dag_cli_replays_across_processes_and_keeps_journal_separate() {
+    let dir = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+    let root = dir.path();
+    let state = root.join("state");
+    let git = |args: &[&str]| {
+        assert!(
+            Command::new("git")
+                .current_dir(root)
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args([
+                    "-c",
+                    "user.name=test",
+                    "-c",
+                    "user.email=git@example.invalid"
+                ])
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    git(&["init", "-q", "-b", "main"]);
+    std::fs::write(root.join("file"), b"hello").unwrap();
+    git(&["add", "file"]);
+    git(&["commit", "-qm", "base"]);
+    let run = |owner: &str, args: &[&str], q: &str| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_lkjyolo"))
+            .env_clear()
+            .arg("--state")
+            .arg(&state)
+            .args([
+                "inspect-dag",
+                "--owner",
+                owner,
+                "--workspace",
+                "ws",
+                "--repo",
+            ])
+            .arg(format!("demo={}", root.display()))
+            .args(args)
+            .stdout(Stdio::piped())
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(q.as_bytes()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(
+            out.status.success(),
+            v["status"] == "done" || v["status"] == "running",
+            "{v}"
+        );
+        v
+    };
+    let q=json!({"submission_id":"request1","nodes":[
+        {"op":"manifest","id":"list","depends_on":[],"repo":"demo","revision":"HEAD","paths":["file"]},
+        {"op":"bundle","id":"read","depends_on":["list"],"manifest":"list","ranges":[{"path":"file","offset":0,"length":5}]}
+    ]}).to_string();
+    let replies = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..6)
+            .map(|_| scope.spawn(|| run("alice", &["submit"], &q)))
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    let receipt = run("alice", &["status", "request1"], "");
+    assert_eq!(receipt["status"], "done", "{receipt}");
+    assert!(replies.contains(&receipt));
+    for r in replies {
+        for i in 0..2 {
+            if !r["nodes"][i]["cursor"].is_null() {
+                assert_eq!(r["nodes"][i], receipt["nodes"][i]);
+            }
+        }
+    }
+    std::fs::remove_file(root.join(".git/HEAD")).unwrap();
+    assert_eq!(run("alice", &["submit"], &q), receipt);
+    assert_eq!(run("alice", &["cancel", "request1"], ""), receipt);
+    assert_eq!(
+        run("bob", &["cancel", "request1"], "")["code"],
+        "unavailable"
+    );
+    let cursor = receipt["nodes"][1]["cursor"].as_str().unwrap();
+    let page = run("alice", &["status", "request1", "--cursor", cursor], "");
+    assert_eq!(page["result"]["items"][0]["base64"], "aGVsbG8=");
+    assert_eq!(
+        run("alice", &["submit"], &q.replace("file", "other"))["code"],
+        "conflict"
+    );
+    assert!(state.join("dag.sqlite3").is_file());
+    assert!(!state.join("requests.sqlite3").exists());
+}

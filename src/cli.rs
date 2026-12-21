@@ -36,19 +36,43 @@ pub struct SessionOptions {
     pub session_id: String,
 }
 
+#[derive(Args, Debug)]
+pub struct InspectOptions {
+    #[arg(long)]
+    owner: String,
+    #[arg(long)]
+    workspace: String,
+    #[arg(long, required = true, value_name = "NAME=/absolute/path")]
+    repo: Vec<String>,
+    /// Exact shared Git directory granted to a linked worktree.
+    #[arg(long, value_name = "NAME=/absolute/path")]
+    common_dir: Vec<String>,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum DagCommand {
+    /// Read one JSON graph from stdin.
+    Submit,
+    Status {
+        submission_id: String,
+        #[arg(long)]
+        cursor: Option<String>,
+    },
+    Cancel {
+        submission_id: String,
+    },
+}
+
 #[derive(Subcommand, Debug)]
 pub enum Action {
     /// Offline JSONL reads of committed Git objects. Uncommitted edits are excluded.
-    InspectTree {
-        #[arg(long)]
-        owner: String,
-        #[arg(long)]
-        workspace: String,
-        #[arg(long, required = true, value_name = "NAME=/absolute/path")]
-        repo: Vec<String>,
-        /// Exact shared Git directory granted to a linked worktree.
-        #[arg(long, value_name = "NAME=/absolute/path")]
-        common_dir: Vec<String>,
+    InspectTree(InspectOptions),
+    /// Offline, durable read-only inspection graphs.
+    InspectDag {
+        #[command(flatten)]
+        access: InspectOptions,
+        #[command(subcommand)]
+        command: DagCommand,
     },
     /// Serve the six-tool authenticated Streamable HTTP MCP
     Serve {
@@ -196,19 +220,50 @@ pub fn dispatch(cli: Cli) -> Result<Option<Value>> {
         crate::gateway::serve(serde_json::from_slice(&fs::read(config)?)?)?;
         return Ok(None);
     }
-    if let Action::InspectTree {
-        owner,
-        workspace,
-        repo,
-        common_dir,
-    } = &cli.action
-    {
-        crate::inspect_tree::serve(owner, workspace, repo, common_dir)?;
+    if let Action::InspectTree(options) = &cli.action {
+        crate::inspect_tree::serve(
+            &options.owner,
+            &options.workspace,
+            &options.repo,
+            &options.common_dir,
+        )?;
         return Ok(None);
     }
-    let state = absolute(&cli.state.unwrap_or(home()?.join(".local/state/lkjyolo")))?;
+    let state = match cli.state {
+        Some(path) => absolute(&path)?,
+        None => home()?.join(".local/state/lkjyolo"),
+    };
     let value = match cli.action {
-        Action::Serve { .. } | Action::InspectTree { .. } => unreachable!(),
+        Action::Serve { .. } | Action::InspectTree(_) => unreachable!(),
+        Action::InspectDag { access, command } => {
+            use crate::inspect_tree::{Access, INPUT, Inspector, dag, parse_mappings};
+            let repos = parse_mappings(&access.repo)?;
+            let common_dirs = parse_mappings(&access.common_dir)?;
+            ensure!(
+                common_dirs.keys().all(|k| repos.contains_key(k)),
+                "Unknown common directory alias"
+            );
+            let auth = Access {
+                owner_id: &access.owner,
+                workspace_id: &access.workspace,
+                repos: &repos,
+                common_dirs: &common_dirs,
+            };
+            match command {
+                DagCommand::Submit => {
+                    let mut input = Vec::new();
+                    std::io::stdin()
+                        .take(INPUT as u64 + 1)
+                        .read_to_end(&mut input)?;
+                    Inspector::new()?.submit(&state, &auth, &input).wait()
+                }
+                DagCommand::Status {
+                    submission_id,
+                    cursor,
+                } => dag::status(&state, &auth, &submission_id, cursor.as_deref()),
+                DagCommand::Cancel { submission_id } => dag::cancel(&state, &auth, &submission_id),
+            }
+        }
         Action::McpCall { json_base64 } => {
             use base64::Engine as _;
             ensure!(json_base64.len() <= 3 * 1024 * 1024, "Payload too large");

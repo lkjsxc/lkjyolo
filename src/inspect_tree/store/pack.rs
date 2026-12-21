@@ -118,13 +118,13 @@ impl Store {
                 if packs.len() == 256 {
                     return Err(Limit);
                 }
-                let cached = if packs.len() < 8 {
-                    previous.remove(id).flatten()
-                } else {
-                    None
-                };
-                packs.push((id.to_owned(), cached));
+                packs.push((id.to_owned(), None));
             }
+        }
+        // Stable probe order across filesystems and repeated reads.
+        packs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        for (id, cached) in packs.iter_mut().take(8) {
+            *cached = previous.remove(id).flatten();
         }
         self.packs = packs;
         Ok(())
@@ -166,6 +166,12 @@ impl Store {
         // REF deltas keep the current pack open while resolving the base.
         // OFS recursion reuses its descriptor.
         if self.open_packs >= 12 {
+            #[cfg(test)]
+            crate::inspect_tree::tests::graphs::pause_read(
+                self.identity()[0],
+                self.packs.iter().filter(|(_, i)| i.is_some()).count(),
+                self.open_packs,
+            );
             return Err(Limit);
         }
         let mut found = self.find_pack(oid)?;

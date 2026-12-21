@@ -684,3 +684,5 @@ fn git_multibyte_ofs_delta_matches_cat_file() {
     }
     assert!(checked > 0, "no multi-byte OFS_DELTA in Git fixture");
 }
+
+pub(super) mod graphs;

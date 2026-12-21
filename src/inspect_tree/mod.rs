@@ -1,5 +1,6 @@
 //! Offline immutable reads. The embedding operator supplies the authenticated
 //! identity and current grants separately from untrusted JSON lines.
+pub mod dag;
 mod pool;
 mod store;
 
@@ -32,11 +33,12 @@ const MAX_EXPANSION: usize = 16 << 20;
 const OWNER: usize = 32 << 20;
 const GLOBAL: usize = 128 << 20;
 const TTL: Duration = Duration::from_secs(300);
-const INPUT: usize = 64 << 10;
+pub(crate) const INPUT: usize = 64 << 10;
 
 #[derive(Debug)]
 enum Error {
     Invalid,
+    Conflict,
     Missing,
     Unavailable,
     Limit,
@@ -48,6 +50,7 @@ type Result<T> = std::result::Result<T, Error>;
 impl Error {
     fn response(self) -> Value {
         let code = match self {
+            Conflict => "conflict",
             Invalid => "invalid",
             Missing => "missing",
             Unavailable => "unavailable",
@@ -85,7 +88,7 @@ enum Request {
         request_id: String,
         snapshot: String,
         tree: String,
-        ranges: Vec<RangeObject>,
+        ranges: Vec<MapObject<Range>>,
     },
     Page {
         request_id: String,
@@ -104,27 +107,27 @@ struct Range {
 
 // Derived struct deserializers also accept positional sequences. Require
 // an object while retaining duplicate-key checks in the derived visitor.
-struct RangeObject(Range);
+#[derive(Serialize)]
+struct MapObject<T>(T);
 
-impl<'de> Deserialize<'de> for RangeObject {
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for MapObject<T> {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
-        struct Object;
-        impl<'de> serde::de::Visitor<'de> for Object {
-            type Value = RangeObject;
+        struct Object<T>(std::marker::PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Object<T> {
+            type Value = MapObject<T>;
 
             fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a range object")
+                f.write_str("an object")
             }
 
             fn visit_map<M: serde::de::MapAccess<'de>>(
                 self,
                 map: M,
             ) -> std::result::Result<Self::Value, M::Error> {
-                Range::deserialize(serde::de::value::MapAccessDeserializer::new(map))
-                    .map(RangeObject)
+                T::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(MapObject)
             }
         }
-        d.deserialize_map(Object)
+        d.deserialize_map(Object(std::marker::PhantomData))
     }
 }
 
@@ -312,7 +315,7 @@ impl Core {
                 }
                 let mut plan = Vec::new();
                 let mut changed = Vec::new();
-                for RangeObject(r) in ranges {
+                for MapObject(r) in ranges {
                     if !valid_path(&r.path)
                         || !valid_oid(&r.oid)
                         || r.oid.len() != tree.len()
@@ -375,8 +378,16 @@ impl Core {
         id: String,
         repo: String,
         revision: String,
-        mut paths: Vec<String>,
+        paths: Vec<String>,
     ) -> Result<Value> {
+        let s = Self::snapshot(access, repo, revision, paths)?;
+        let response = json!({"status":"done","request_id":id,"snapshot":s.handle,"tree":s.tree,"commit":s.commit,
+            "ttl_seconds":TTL.as_secs(),"files":s.files});
+        self.cache.lock().map_err(|_| Unavailable)?.insert(s)?;
+        Ok(response)
+    }
+
+    fn validate_manifest(repo: &str, revision: &str, paths: &mut [String]) -> Result<()> {
         if paths.len() > 64 {
             return Err(Limit);
         }
@@ -389,6 +400,19 @@ impl Core {
         {
             return Err(Invalid);
         }
+        if revision != "HEAD" && !valid_oid(revision) {
+            return Err(Invalid);
+        }
+        Ok(())
+    }
+
+    fn snapshot(
+        access: &Access<'_>,
+        repo: String,
+        revision: String,
+        mut paths: Vec<String>,
+    ) -> Result<Arc<Snapshot>> {
+        Self::validate_manifest(&repo, &revision, &mut paths)?;
         let mut store = access.open(&repo)?;
         let (commit, tree) = store.resolve(&revision)?;
         let mut total = 0;
@@ -431,10 +455,7 @@ impl Core {
             created: Instant::now(),
             charge,
         });
-        let response = json!({"status":"done","request_id":id,"snapshot":s.handle,"tree":s.tree,"commit":s.commit,
-            "ttl_seconds":TTL.as_secs(),"files":s.files});
-        self.cache.lock().map_err(|_| Unavailable)?.insert(s)?;
-        Ok(response)
+        Ok(s)
     }
 
     fn get(&self, access: &Access<'_>, handle: &str) -> Result<(Arc<Snapshot>, Store)> {
@@ -572,7 +593,7 @@ fn split_page(plan: &[Span]) -> (&[Span], &[Span]) {
     (plan, &[])
 }
 
-fn parse_mappings(mappings: &[String]) -> anyhow::Result<BTreeMap<String, PathBuf>> {
+pub(crate) fn parse_mappings(mappings: &[String]) -> anyhow::Result<BTreeMap<String, PathBuf>> {
     let mut repos = BTreeMap::new();
     for mapping in mappings {
         let (name, root) = mapping

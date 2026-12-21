@@ -151,3 +151,91 @@ The cache holds only manifest metadata. Each page reopens the pinned commit,
 trees and selected blobs so pruning fails explicitly even after a successful
 read. The reader extracts all ranges for a file and drops its blob before
 loading the next file. Moving HEAD never redirects a read.
+
+## Durable offline graphs
+
+Use `inspect-dag` to submit a single JSON graph on stdin, retrieve a receipt
+or cancel work. The CLI waits for the creating run. A second process can
+inspect or cancel it through the same private `--state` directory. For
+example, from a regular checkout with a committed README, run
+
+```sh
+state="$(mktemp -d)"
+inspect() {
+    target/debug/lkjyolo --state "$state" inspect-dag --owner example \
+        --workspace local --repo demo="$(pwd -P)" "$@"
+}
+inspect submit <<'JSON'
+{"submission_id":"sample","nodes":[
+  {"op":"manifest","id":"list","depends_on":[],"repo":"demo","revision":"HEAD","paths":["README.md"]},
+  {"op":"bundle","id":"read","depends_on":["list"],"manifest":"list",
+   "ranges":[{"path":"README.md","offset":0,"length":1024}]}
+]}
+JSON
+inspect status sample
+inspect status sample --cursor '<cursor from read>'
+inspect cancel sample
+```
+
+The flags supply trusted identity and grants for this local pilot. Anyone
+able to run the CLI as the state owner controls those flags. An embedding
+service must build `Access` from authenticated identity and server configuration
+on every call. Only manifest nodes select an alias. Use the same canonical
+`--repo` and optional linked `--common-dir` bindings on every call. The
+JSON has no authority fields. The database binds receipts to the workspace
+and exact configured paths for the aliases used in that graph. Revoking or
+changing a binding denies access. Historical results remain readable if
+objects disappear or HEAD moves. Status never probes repository filesystems.
+Rotate the workspace identity when repurposing a path for a different trust
+domain.
+
+### Admission and execution
+
+* Limit the whole JSON document to 64 KiB. Supply 1–6 nodes with unique
+  IDs, explicit `depends_on` arrays and the ID syntax above for node IDs,
+  submission IDs and aliases. Unknown fields, unknown or repeated parents,
+  cycles and missing grants fail before any node starts.
+* Manifest inputs and object budgets follow the single-read rules above.
+  Each manifest resolves independently when its turn starts. Name one
+  manifest as a direct parent of each bundle. The graph supplies the tree
+  and object IDs from that pinned parent. Select only its paths. Use
+  1–16 ranges with the same offset and length rules, up to 192 KiB of
+  requested lengths per bundle. Split larger reads into separate nodes.
+  Validation checks static limits first. File sizes and repository-dependent
+  limits are checked during execution.
+* Each graph runs one ready node at a time in input order, skipping
+  descendants of failures and continuing independent work. Its snapshots
+  stay private to that run. Six graphs may be active per state directory,
+  up to two per owner across workspaces. Share one inspector per service
+  so standalone reads and graphs draw from the same six threads. Excess
+  submissions return `limit` without consuming the ID.
+* In Rust, `Inspector::submit` performs synchronous SQLite admission and
+  returns a handle. Use `wait()` outside Tokio or await `receive()`.
+  Dropping the handle detaches the caller. Use `dag::status` and
+  `dag::cancel` separately. Run these short SQLite operations and admission
+  off the async event loop. They need no inspector permit or Git I/O.
+
+### Recovery
+
+The key is (owner, submission ID). A SHA-256 digest of the typed JSON
+ignores object key order and whitespace. Array order is significant.
+Replays return current receipts, including while running. Changed typed
+inputs under the same key give `conflict`. Different owners can use the
+same ID independently. Unknown and foreign receipts give `unavailable`.
+
+One page lists all nodes in input order with `id`, `status` and `cursor`.
+A non-null cursor retrieves a single saved result, including error details,
+under the same identity, grants and submission ID. Results fit in 512 KiB
+and can be read repeatedly. Nodes move from `pending` to `running`, then
+`done` or `error`. Failed dependencies yield `skipped`. Cancellation
+atomically marks unfinished nodes `cancelled`, preserves completed results
+and discards late results. A blocked syscall can still occupy its slot
+until it returns. If the worker process dies, the next access detects its
+released file lock. Running nodes become `unknown` and pending nodes
+become `skipped`. No node is automatically retried.
+
+Use a private local state directory with working file locks and SQLite WAL.
+Keep it independent of untrusted repository mounts. `dag.sqlite3` is
+separate from `requests.sqlite3`. Receipts include file contents and have
+no automatic expiry. Protect and monitor disk usage. Deleting the database
+also deletes deduplication history.
