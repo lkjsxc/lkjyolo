@@ -22,7 +22,7 @@ version labels and the client's choice of tool are outside the fingerprint.
 Call `get_result` with this argument object, substituting the observed digest.
 
 ```json
-{"mode":"capabilities","expected_fingerprint":"47e10cb9701e4beb69e04d3cb16d2bb2a2ec1fc709206faebd0435a823314ab1"}
+{"mode":"capabilities","expected_fingerprint":"c93e1f146f23840da2bab03f648f59192464f4497c21867c52e91eab2e5b3dc1"}
 ```
 
 The authenticated reply contains only `fingerprint`, `server_version`,
@@ -31,6 +31,14 @@ when the digest is omitted). A mismatch calls for comparing the tools,
 required fields, constraints and versions separately. For example, check for
 `list_sessions`, optional operation IDs and the `write_stdin.wait_seconds` enum.
 A matching package and gateway can still have a filtered host action list.
+
+Gateway 0.4.2 and both plugin 0.6.7 variants describe seven tools. The
+seventh, [`inspect_dag`](inspect-tree.md), includes the submit, status and
+cancel variants and nested manifest and bundle constraints. A match says
+nothing about configured aliases or current grants. An unconfigured gateway
+advertises the schema and returns `unavailable`. Standalone `inspect-tree`
+remains local. Recover DAG work through `inspect_dag` status using the
+original submission ID and optional node cursor.
 
 A local server uses the running binary's version. Coder authentication still
 runs, but this mode skips workspace lookup, shell, bootstrap and journal.
@@ -46,7 +54,11 @@ and provides no proof of current workspace availability or identity.
 `/lkjyolo/healthz` exposes process aggregates. Compare samples only within
 one gateway lifetime (`process_started_unix`, Unix seconds). The existing
 `global_permit_refusals_total` counts capacity rejection before authentication.
-The `stages` counters are independent and can change while sampling.
+With inspection enabled, ordinary calls can be refused one permit below the
+limit to keep status and cancel available. The separate body reader limit
+can also give HTTP 429 before admission without changing this counter.
+An active graph retains its permit across disconnects. The `stages` counters
+are independent and can change while sampling.
 
 | Counter | Observation |
 | --- | --- |

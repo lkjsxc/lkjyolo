@@ -1,8 +1,11 @@
-//! Offline typed graphs. A single lease covers one sequential topological
+//! Typed inspection graphs. A single lease covers one sequential topological
 //! traversal. Only the creating transaction can dispatch work.
 mod receipts;
+mod service;
 use super::*;
 use receipts::Journal;
+pub use service::InspectionConfig;
+pub(crate) use service::{Action, Service};
 use std::{collections::BTreeSet, path::Path};
 use tokio::sync::oneshot;
 
@@ -10,7 +13,17 @@ use tokio::sync::oneshot;
 #[serde(deny_unknown_fields)]
 struct Graph {
     submission_id: String,
+    #[serde(deserialize_with = "object_nodes")]
     nodes: Vec<Node>,
+}
+
+fn object_nodes<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Vec<Node>, D::Error> {
+    Ok(Vec::<MapObject<Node>>::deserialize(d)?
+        .into_iter()
+        .map(|n| n.0)
+        .collect())
 }
 
 #[derive(Deserialize, Serialize)]
@@ -234,7 +247,8 @@ fn binding(access: &Access<'_>, aliases: &BTreeSet<&str>) -> Result<String> {
         roots.push((name, root, common));
     }
     Ok(sha256(
-        &serde_json::to_vec(&(access.workspace_id, roots)).map_err(|_| Unavailable)?,
+        &serde_json::to_vec(&(access.workspace_id, access.grant_generation, roots))
+            .map_err(|_| Unavailable)?,
     ))
 }
 
@@ -260,40 +274,50 @@ impl Inspector {
     /// Synchronous, short SQLite admission. Replays and refusals return an
     /// immediate receipt without reserving an inspector thread.
     pub fn submit(&self, state: &Path, access: &Access<'_>, input: &[u8]) -> Submission {
-        match self.admit(state, access, input) {
-            Ok(handle) => handle,
-            Err(e) => {
+        let graph = if input.len() > INPUT {
+            Err(Limit)
+        } else {
+            serde_json::from_slice::<MapObject<Graph>>(input)
+                .map(|g| g.0)
+                .map_err(|_| Invalid)
+        };
+        match graph.and_then(|g| self.admit(state, access, g, ())) {
+            Ok((_, Some(handle))) => handle,
+            immediate => {
                 let (tx, rx) = oneshot::channel();
-                let _ = tx.send(Err(e));
+                let _ = tx.send(immediate.map(|(page, _)| page));
                 Submission(rx)
             }
         }
     }
 
-    fn admit(&self, state: &Path, access: &Access<'_>, input: &[u8]) -> Result<Submission> {
-        if input.len() > INPUT {
-            return Err(Limit);
-        }
-        let MapObject(mut graph): MapObject<Graph> =
-            serde_json::from_slice(input).map_err(|_| Invalid)?;
+    fn admit(
+        &self,
+        state: &Path,
+        access: &Access<'_>,
+        mut graph: Graph,
+        capacity: impl Send + 'static,
+    ) -> Result<(Value, Option<Submission>)> {
         let grants = pool::Grants::copy(access)?;
         let digest = sha256(&serde_json::to_vec(&graph).map_err(|_| Invalid)?);
-        let mut db = Journal::open(state, access, &graph.submission_id)?;
+        let mut db = Journal::open(state, access, &graph.submission_id, true)?;
         if db.existing(access, Some(&digest))? {
-            let (tx, rx) = oneshot::channel();
             let page = db.page(&graph.submission_id, None)?;
             db.commit()?;
-            let _ = tx.send(Ok(page));
-            return Ok(Submission(rx));
+            return Ok((page, None));
         }
         let order = graph.validate()?;
-        let permit = self.pool.reserve()?;
+        let permit = self.pool.reserve(access.owner_id)?;
         let lease = db.insert(state, access, &graph, &digest)?;
+        let page = db.page(&graph.submission_id, None)?;
         let rx = self.pool.dispatch(permit, move || {
+            // Hold the gateway slot across all sequential nodes, including
+            // after cancellation or an HTTP disconnect.
+            let _capacity = capacity;
             let _lease = lease;
             graph.run(&grants.access(), order, db)
         })?;
-        Ok(Submission(rx))
+        Ok((page, Some(Submission(rx))))
     }
 }
 
@@ -312,12 +336,18 @@ fn control(
     cursor: Option<&str>,
     cancel: bool,
 ) -> Result<Value> {
-    let db = Journal::open(state, access, id)?;
+    let mut db = Journal::open(state, access, id, cancel)?;
     if !db.existing(access, None)? {
         return Err(Unavailable);
     }
     if cancel {
         db.cancel()?;
+    } else if db.orphan(state)? {
+        db.commit()?;
+        db = Journal::open(state, access, id, true)?;
+        if !db.existing(access, None)? {
+            return Err(Unavailable);
+        }
     }
     let page = db.page(id, cursor)?;
     db.commit()?;
@@ -336,6 +366,7 @@ mod tests {
         let auth = Access {
             owner_id: "owner",
             workspace_id: "ws",
+            grant_generation: 0,
             repos: &repos,
             common_dirs: &BTreeMap::new(),
         };
@@ -345,7 +376,7 @@ mod tests {
         let input = serde_json::to_vec(&graph).unwrap();
         graph.validate().unwrap();
         {
-            let mut db = Journal::open(&state, &auth, "g").unwrap();
+            let mut db = Journal::open(&state, &auth, "g", true).unwrap();
             let _lease = db.insert(&state, &auth, &graph, &sha256(&input)).unwrap();
             assert!(db.claim("0", false).unwrap());
             assert!(db.complete("0", Ok(json!({"status":"done"}))).unwrap());

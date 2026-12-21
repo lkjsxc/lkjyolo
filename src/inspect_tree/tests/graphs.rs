@@ -22,6 +22,10 @@ fn reject_entire_graph_before_execution() {
     let state = &tmp.path().join("state");
     for (path, val) in [
         ("/nodes", json!([])),
+        (
+            "/nodes/1",
+            json!(["manifest", "list", [], "repo", "HEAD", ["d/a"]]),
+        ),
         ("/nodes", json!(vec![graph("g")["nodes"][1].clone(); 7])),
         ("/nodes/0/id", json!("list")),
         ("/nodes/1/depends_on", json!(["read"])),
@@ -115,7 +119,7 @@ fn disconnected_replay_conflict_and_grant_isolation() {
             "unavailable"
         );
         assert_eq!(cancel(state, &access, "g")["code"], "unavailable");
-        if access.owner_id == "alice" {
+        if access.owner_id == "alice" && access.workspace_id == "ws" {
             assert_eq!(
                 r.reader
                     .submit(state, &access, q.to_string().as_bytes())
@@ -124,6 +128,20 @@ fn disconnected_replay_conflict_and_grant_isolation() {
             );
         }
     }
+    let second = Access {
+        workspace_id: "ws2",
+        ..r.access()
+    };
+    assert_eq!(
+        r.reader
+            .submit(state, &second, q.to_string().as_bytes())
+            .wait()["status"],
+        "done"
+    );
+    assert_eq!(
+        status(state, &second, "g", Some(cursor))["code"],
+        "unavailable"
+    );
     let eve = Access {
         owner_id: "eve",
         ..r.access()
@@ -206,11 +224,11 @@ fn hostile_dag_saturation() {
     fs::write(root.join("HEAD"), store::hex(&target)).unwrap();
     for i in 0..256 {
         let stem = packs.join(format!("pack-{i:040x}"));
-        let id = if i == 255 { target } else { [0; 20] };
+        let id = if i >= 243 { [i as u8; 20] } else { [0; 20] };
         fs::write(stem.with_extension("idx"), packs::index(&id, 12)).unwrap();
-        if i == 255 {
+        if i >= 243 {
             let mut pack = packs::header(1);
-            packs::append(&mut pack, 7, &target, &[0, 1, 1, 0]);
+            packs::append(&mut pack, 7, &[i as u8 - 1; 20], &[0, 1, 1, 0]);
             fs::write(stem.with_extension("pack"), pack).unwrap();
         }
     }
@@ -221,7 +239,35 @@ fn hostile_dag_saturation() {
         owner_id: "healthy",
         ..good.access()
     };
-    let first = reader.request(&healthy, manifest(&["b"]).to_string().as_bytes());
+    // Use the same deterministic descriptor barrier to hold two standalone
+    // calls. A third standalone or graph for that owner cannot take a slot.
+    let input = manifest(&["b"]).to_string();
+    let mut standalone = Vec::new();
+    for workspace_id in ["first", "second"] {
+        let auth = Access {
+            workspace_id,
+            ..bad.access()
+        };
+        let job = reader.start(&auth, input.as_bytes()).unwrap();
+        let (_, _, release) = events.recv_timeout(Duration::from_secs(10)).unwrap();
+        standalone.push((job, release));
+    }
+    assert_eq!(
+        reader.request(&bad.access(), input.as_bytes())["code"],
+        "limit"
+    );
+    assert_eq!(
+        reader
+            .submit(state, &bad.access(), graph("capped").to_string().as_bytes())
+            .wait()["code"],
+        "limit"
+    );
+    let first = reader.request(&healthy, input.as_bytes());
+    assert_eq!(first["status"], "done");
+    for (job, release) in standalone {
+        release.send(()).unwrap();
+        assert!(matches!(job.blocking_recv(), Ok(Err(Limit))));
+    }
     let read = bundle(&first, &[(0, 5)]).to_string();
     let saved = reader
         .submit(state, &healthy, graph("saved").to_string().as_bytes())
@@ -386,4 +432,29 @@ fn six_nodes_return_small_states_and_detached_bounded_results() {
         "unavailable"
     );
     assert_eq!(submit(&r, state, &request), page);
+}
+
+#[test]
+fn sqlite_contention_is_retryable_and_distinct_from_missing_receipts() {
+    let r = Repo::new("sha1");
+    let tmp = grant_tempdir();
+    let state = tmp.path().join("state");
+    assert_eq!(submit(&r, &state, &graph("pending"))["status"], "done");
+    let writer = rusqlite::Connection::open(state.join("dag.sqlite3")).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    assert_eq!(
+        status(&state, &r.access(), "pending", None)["status"],
+        "done"
+    );
+    assert_eq!(
+        status(&state, &r.access(), "other", None)["code"],
+        "unavailable"
+    );
+    let busy = cancel(&state, &r.access(), "pending");
+    assert_eq!(
+        busy,
+        json!({"status":"error","code":"storage_busy","retryable":true})
+    );
+    writer.execute_batch("ROLLBACK").unwrap();
+    assert_eq!(cancel(&state, &r.access(), "pending")["status"], "done");
 }

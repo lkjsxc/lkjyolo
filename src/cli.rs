@@ -74,7 +74,7 @@ pub enum Action {
         #[command(subcommand)]
         command: DagCommand,
     },
-    /// Serve the six-tool authenticated Streamable HTTP MCP
+    /// Serve the authenticated Streamable HTTP MCP
     Serve {
         #[arg(long)]
         config: PathBuf,
@@ -246,6 +246,7 @@ pub fn dispatch(cli: Cli) -> Result<Option<Value>> {
             let auth = Access {
                 owner_id: &access.owner,
                 workspace_id: &access.workspace,
+                grant_generation: 0,
                 repos: &repos,
                 common_dirs: &common_dirs,
             };

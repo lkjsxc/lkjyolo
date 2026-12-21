@@ -1,8 +1,87 @@
-# Offline Git inspection pilot
+# Read committed Git files
 
-The inspector reads regular files from one committed Git tree. **Uncommitted edits are
-excluded**, including staged changes. This is a local library and disposable
-JSONL command. The six MCP tools and their contract are unchanged.
+The inspector reads regular files from committed Git trees. **Uncommitted
+edits are excluded**, including staged changes. The local JSONL command
+provides standalone reads. The CLI and authenticated gateway also support
+small graphs of manifest and bundle reads with durable receipts.
+
+## Gateway configuration
+
+The `inspect_dag` MCP schema is always advertised. Without `inspection`,
+calls return `unavailable`. Add an explicit section to the gateway config
+to enable the tool. This example fragment uses the local backend.
+
+```json
+{
+  "inspection": {
+    "state": "/srv/lkjyolo/private/inspection",
+    "owners": {
+      "local": {
+        "workspace_id": "example",
+        "grant_generation": 1,
+        "repos": {"demo": "/srv/mounts/example"},
+        "common_dirs": {}
+      }
+    }
+  }
+}
+```
+
+Use physical absolute paths to operator-controlled directories visible to
+the gateway. Mount repository data read-only. The gateway checks directories
+at startup and opens components without following links during inspection.
+No workspace shell, bootstrap, CLI forwarding or implicit checkout is involved.
+Keep the dedicated private state directory outside all mounts and inaccessible
+to the workspace. The local token represents one owner named `local`.
+For Coder use authenticated user IDs as owner keys and pin one workspace
+UUID per owner. Each operation checks the selected workspace ID and its
+ownership. A single-workspace route also checks the configured owner and
+workspace name. Tool inputs cannot supply identity, paths to repositories,
+generation or grants. Only aliases select repositories.
+
+To change grants, drain the old gateway, update the configuration and restart
+against the same inspection state. Increase the positive `grant_generation`
+before changing trust domains, including when reusing a path. Never reuse a
+generation. A change invalidates every graph for that grant. Removing one
+alias or changing its path invalidates graphs using it. A lifetime lock
+covers detached workers. Before serving, startup purges invalid and expired
+results in transactions of up to 32 graphs. To revoke all grants and purge,
+start once with the same state and `"owners":{}`. Omitting the entire
+section disables access without opening the database. Loss of Coder access
+blocks retrieval on the next check. Remove the corresponding configured
+grant and restart to purge stored results.
+
+### Submit and recover over MCP
+
+Pass each of these objects separately as `inspect_dag` arguments. Submission
+returns a state page as soon as work is admitted. Poll for a node cursor
+before retrieving that result. Cancel only when the remaining work is unwanted.
+
+```json
+{"op":"submit","submission_id":"sample","nodes":[{"op":"manifest","id":"files","depends_on":[],"repo":"demo","revision":"HEAD","paths":["README.md"]},{"op":"bundle","id":"read","depends_on":["files"],"manifest":"files","ranges":[{"path":"README.md","offset":0,"length":1024}]}]}
+{"op":"status","submission_id":"sample"}
+{"op":"status","submission_id":"sample","cursor":"<node cursor>"}
+{"op":"cancel","submission_id":"sample"}
+```
+
+### Capacity and timeouts
+
+* Set `permit_limit` between 2 and 256. One gateway permit remains available
+  to status and cancel under ordinary load. Each graph retains one permit
+  across its sequential nodes, including during disconnect or cancellation.
+  Pre-authentication body reads have a separate bound of `permit_limit`.
+  HTTP 429 means retry after backoff. Controls can also saturate each other.
+* After authentication, two blocking submissions and four blocking controls
+  can proceed concurrently. Callers wait at most two seconds for this stage,
+  including workspace verification. A timeout does not abort a system call.
+  A blocked task holds its capacity until it exits. Recheck status after
+  `storage_busy` and retry the same ID and arguments if necessary.
+* At startup the gateway raises the soft `RLIMIT_NOFILE` if needed to
+  `512 + 2 * permit_limit`, or fails with the required value. Allow additional
+  headroom for unrelated traffic and enforce connection limits at the proxy.
+* Gateway maintainers should test with both a disconnected client and a
+  stalled worker whenever changing admission. Count the worker until it
+  releases the underlying resource. Check control access while it is stalled.
 
 ## Run locally
 
@@ -22,9 +101,10 @@ ignores the global state path and never opens the journal. The flags simulate
 a single trusted identity. They do not authenticate a network client.
 
 In Rust, share one `inspect_tree::Inspector` across readers and pass a fresh
-`Access` to `request` from the authenticated owner, workspace and current
+`Access` to `request` from the authenticated owner, workspace, generation and current
 repository grants. Use `request_async` from Tokio. Six dedicated blocking
-threads serve one shared inspector. A semaphore rejects excess calls with
+threads serve one shared inspector. Each owner can hold two of the six slots across
+all workspaces, standalone reads and graphs. Excess work returns
 `limit`, and dropping a receiver leaves its permit with the running read.
 Keep these values outside the caller's JSON. A grant allows
 the repository's HEAD and its ancestors at admission. Removing the grant or
@@ -126,7 +206,9 @@ metadata objects and delta instructions to 4 MiB each, delta depth to 64,
 pack indexes to 256, ancestry traversal to 16,384 entries and overall decode
 work to 256 MiB per request. A request retains up to eight index descriptors and
 uses one more transiently. At most twelve packs may be open at once across
-recursive reference deltas. Offset deltas reuse the current descriptor. A miss or disappearing pack/index triggers at most one
+recursive reference deltas. Both offset and same-pack reference deltas
+reuse open descriptors. Only distinct packs on the active chain count
+toward twelve. A miss or disappearing pack/index triggers at most one
 new directory listing per request. An already open index remains usable
 after unlink. The 65,536-step budget counts pack directory entries, index
 probes, object lookups, packed entries and ancestry queue visits. Each pack
@@ -140,7 +222,7 @@ Provide complete local objects. Unsupported layouts fail closed with
 packs and packed-refs over 4 MiB. A malformed index can fail any packed
 lookup that reaches it, including a lookup for an object in another pack.
 
-Each random 256-bit snapshot binds owner, workspace, repository, commit, tree
+Each random 256-bit snapshot binds owner, workspace, generation, repository, commit, tree
 and normalized manifest digest for 300 seconds. Opaque cursors seal the
 remaining plan against that snapshot and request ID. Cache admission charges
 retained manifest allocations and a 4 KiB overhead allowance per entry.
@@ -152,7 +234,7 @@ trees and selected blobs so pruning fails explicitly even after a successful
 read. The reader extracts all ranges for a file and drops its blob before
 loading the next file. Moving HEAD never redirects a read.
 
-## Durable offline graphs
+## Durable graphs from the CLI
 
 Use `inspect-dag` to submit a single JSON graph on stdin, retrieve a receipt
 or cancel work. The CLI waits for the creating run. A second process can
@@ -186,8 +268,8 @@ JSON has no authority fields. The database binds receipts to the workspace
 and exact configured paths for the aliases used in that graph. Revoking or
 changing a binding denies access. Historical results remain readable if
 objects disappear or HEAD moves. Status never probes repository filesystems.
-Rotate the workspace identity when repurposing a path for a different trust
-domain.
+The local CLI uses generation zero. Rotate its workspace identity before
+repurposing a path for a different trust domain.
 
 ### Admission and execution
 
@@ -217,11 +299,11 @@ domain.
 
 ### Recovery
 
-The key is (owner, submission ID). A SHA-256 digest of the typed JSON
+The key is (owner, workspace, submission ID). A SHA-256 digest of the typed JSON
 ignores object key order and whitespace. Array order is significant.
 Replays return current receipts, including while running. Changed typed
-inputs under the same key give `conflict`. Different owners can use the
-same ID independently. Unknown and foreign receipts give `unavailable`.
+inputs under the same key give `conflict`. Different owners or workspaces
+can use the same ID independently. Unknown and foreign receipts give `unavailable`.
 
 One page lists all nodes in input order with `id`, `status` and `cursor`.
 A non-null cursor retrieves a single saved result, including error details,
@@ -234,8 +316,33 @@ until it returns. If the worker process dies, the next access detects its
 released file lock. Running nodes become `unknown` and pending nodes
 become `skipped`. No node is automatically retried.
 
-Use a private local state directory with working file locks and SQLite WAL.
-Keep it independent of untrusted repository mounts. `dag.sqlite3` is
-separate from `requests.sqlite3`. Receipts include file contents and have
-no automatic expiry. Protect and monitor disk usage. Deleting the database
-also deletes deduplication history.
+Status uses a WAL read snapshot. If an unfinished worker appears to have
+lost its lease, recovery rechecks the lease under a writer transaction.
+Control calls allow 750 ms for database contention. Worker writes allow
+10 seconds. A prolonged storage failure can still leave a node `unknown`.
+Retryable database or lock errors report `storage_busy` with `retryable:true`.
+An unknown ID, foreign scope or missing grant gives `unavailable`.
+
+### Storage lifecycle
+
+Use private local storage with reliable file locks and SQLite WAL. Never
+share live gateway state with CLI runs. The separate `dag.sqlite3` database
+uses schema version 1. An existing unversioned pilot schema or unknown
+version fails closed. Archive offline pilot data separately and use a
+fresh directory. The existing `requests.sqlite3` journal is unchanged.
+
+Each owner has 8 MiB across workspaces for serialized result payloads.
+Admission reserves 512 KiB per node. Saving a result atomically exchanges
+its reservation for its actual serialized size. The next writer reclaims
+unused reservations on released leases. If space is insufficient a new
+graph returns `limit` without taking its ID. Results expire seven days
+after admission. A new admission prunes up to 32 expired inactive graphs.
+An idle database may retain expired bytes until startup or admission.
+Purging deletes nodes and cursors while retaining the submission key,
+digest and grant metadata. Under the same binding, an identical replay
+returns `expired` and changed inputs still give `conflict`.
+
+Monitor total disk usage separately. Tombstones, metadata, SQLite pages,
+WAL and backups are outside the payload quota. Logical deletion does not
+guarantee erasure of physical media. Protect backups as file contents.
+Deleting the database also deletes deduplication history.

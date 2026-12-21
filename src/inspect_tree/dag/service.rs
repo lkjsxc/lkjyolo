@@ -1,0 +1,178 @@
+//! Gateway-only authority. Reconciliation completes before the listener opens.
+use super::*;
+use anyhow::{Context, ensure};
+use std::fs::File;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InspectionConfig {
+    state: PathBuf,
+    owners: BTreeMap<String, Grant>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Grant {
+    workspace_id: String,
+    grant_generation: u64,
+    repos: BTreeMap<String, PathBuf>,
+    #[serde(default)]
+    common_dirs: BTreeMap<String, PathBuf>,
+}
+
+impl Grant {
+    fn access<'a>(&'a self, owner: &'a str) -> Access<'a> {
+        Access {
+            owner_id: owner,
+            workspace_id: &self.workspace_id,
+            grant_generation: self.grant_generation,
+            repos: &self.repos,
+            common_dirs: &self.common_dirs,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
+enum Operation {
+    Submit(Graph),
+    Status {
+        submission_id: String,
+        #[serde(default, deserialize_with = "cursor")]
+        cursor: Option<String>,
+    },
+    Cancel {
+        submission_id: String,
+    },
+}
+
+// Omission is allowed, JSON null is not a cursor.
+fn cursor<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<String>, D::Error> {
+    String::deserialize(d).map(Some)
+}
+
+#[derive(Deserialize)]
+pub(crate) struct Action(MapObject<Operation>);
+
+impl Action {
+    pub(crate) fn validate(args: &Value) -> anyhow::Result<()> {
+        let Action(MapObject(op)) =
+            serde_json::from_value(args.clone()).context("Invalid inspect_dag arguments")?;
+        let id = match op {
+            Operation::Submit(mut g) => {
+                g.validate()
+                    .map_err(|_| anyhow::anyhow!("Invalid inspection graph"))?;
+                g.submission_id
+            }
+            Operation::Status {
+                submission_id,
+                cursor,
+            } => {
+                ensure!(
+                    cursor.is_none_or(|s| s.len() == 36),
+                    "Invalid result cursor"
+                );
+                submission_id
+            }
+            Operation::Cancel { submission_id } => submission_id,
+        };
+        validate_id(&id)
+    }
+
+    pub(crate) fn control(&self) -> bool {
+        !matches!(self.0.0, Operation::Submit(_))
+    }
+}
+
+pub(crate) struct Service {
+    config: InspectionConfig,
+    inspector: Inspector,
+    // Detached workers retain this lock, so an old process cannot write
+    // after a replacement has reconciled its grants.
+    lifetime: Arc<File>,
+}
+
+impl Service {
+    pub(crate) fn new(config: InspectionConfig, local: bool) -> anyhow::Result<Self> {
+        ensure!(
+            config.state.is_absolute(),
+            "Inspection state must be absolute"
+        );
+        for (owner, g) in &config.owners {
+            ensure!(
+                !owner.is_empty()
+                    && owner.len() <= 256
+                    && !g.workspace_id.is_empty()
+                    && g.workspace_id.len() <= 256
+                    && g.grant_generation > 0
+                    && g.common_dirs.keys().all(|k| g.repos.contains_key(k))
+                    && g.repos.keys().all(|k| validate_id(k).is_ok()),
+                "Invalid inspection grant"
+            );
+            if local {
+                ensure!(owner == "local", "Local inspection owner must be local");
+            } else {
+                uuid::Uuid::parse_str(&g.workspace_id).context("Expected Coder workspace UUID")?;
+            }
+            let aliases = g.repos.keys().map(String::as_str).collect();
+            binding(&g.access(owner), &aliases)
+                .map_err(|_| anyhow::anyhow!("Invalid inspection paths"))?;
+            for path in g.repos.values().chain(g.common_dirs.values()) {
+                ensure!(
+                    path.is_dir() && path.canonicalize()?.as_os_str() == path.as_os_str(),
+                    "Inspection grants require canonical directory paths"
+                );
+            }
+        }
+        crate::util::private_dir(&config.state)?;
+        let lifetime = Arc::new(
+            crate::util::try_lock(&config.state.join("gateway.lock"))?
+                .context("Inspection state already in use")?,
+        );
+        receipts::reconcile(&config.state, |owner, workspace, aliases, scope| {
+            let Some(g) = config.owners.get(owner) else {
+                return false;
+            };
+            let Ok(names) = serde_json::from_str(aliases) else {
+                return false;
+            };
+            g.workspace_id == workspace
+                && binding(&g.access(owner), &names).is_ok_and(|s| s == scope)
+        })
+        .map_err(|e| {
+            anyhow::anyhow!("Cannot reconcile inspection receipts (expected schema 1): {e:?}")
+        })?;
+        Ok(Self {
+            config,
+            inspector: Inspector::new()?,
+            lifetime,
+        })
+    }
+
+    pub(crate) fn workspace(&self, owner: &str) -> Option<&str> {
+        self.config
+            .owners
+            .get(owner)
+            .map(|g| g.workspace_id.as_str())
+    }
+
+    pub(crate) fn call(&self, owner: &str, action: Action, capacity: impl Send + 'static) -> Value {
+        let Some(g) = self.config.owners.get(owner) else {
+            return Unavailable.response();
+        };
+        let auth = g.access(owner);
+        let state = &self.config.state;
+        match action.0.0 {
+            Operation::Submit(graph) => self
+                .inspector
+                .admit(state, &auth, graph, (capacity, self.lifetime.clone()))
+                .map(|(page, _)| page)
+                .unwrap_or_else(Error::response),
+            Operation::Status {
+                submission_id,
+                cursor,
+            } => status(state, &auth, &submission_id, cursor.as_deref()),
+            Operation::Cancel { submission_id } => cancel(state, &auth, &submission_id),
+        }
+    }
+}

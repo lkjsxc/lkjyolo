@@ -55,7 +55,7 @@ For a known repository, inspect its Git status and applicable `AGENTS.md` before
 editing. If no repository is identified, use `read_file` on the workspace root
 and ask only for details still needed to identify the target.
 
-## Six direct tools
+## Seven direct tools
 
 | Tool | Use |
 | --- | --- |
@@ -65,6 +65,7 @@ and ask only for details still needed to identify the target.
 | `apply_patch` | Create, replace, or delete text files after verifying their previous SHA-256 hashes. |
 | `list_sessions` | List sessions started by `exec_command` with their command, workdir and last known status; use it to find a background job after losing its `session_id`. |
 | `get_result` | Retrieve a saved receipt by `request_id`, or omit the ID to list recent requests. |
+| `inspect_dag` | Read committed Git files by configured alias and recover saved results by `submission_id`. |
 
 For missing or stale actions, check the host binding and the tools actually
 offered in this turn. If available, call `get_result(mode="capabilities")`.
@@ -79,6 +80,31 @@ Give each `exec_command`, `write_stdin`, and `apply_patch` operation a unique
 need new IDs; recovery after a transport failure uses the original ID.
 Keep the complete serialized arguments within 64 KiB. Split large edits by file;
 use commands inside the environment for larger operations.
+
+## Read committed files with inspect_dag
+
+Use a known, authorized alias. Staged and working tree edits are invisible.
+The gateway supplies the workspace and grants. If no alias is configured,
+`unavailable` is expected. For a committed README on alias `demo`, submit
+a graph with a fresh ID and 1–6 nodes. The only operations inside a graph
+are `manifest` and `bundle`. Each bundle depends directly on its manifest.
+
+```json
+{"op":"submit","submission_id":"docs-1","nodes":[
+  {"op":"manifest","id":"files","depends_on":[],"repo":"demo","revision":"HEAD","paths":["README.md"]},
+  {"op":"bundle","id":"bytes","depends_on":["files"],"manifest":"files","ranges":[{"path":"README.md","offset":0,"length":1024}]}
+]}
+```
+
+Poll `inspect_dag` with `{"op":"status","submission_id":"docs-1"}` after
+submission or a disconnect. Add `"cursor":"<node cursor>"` to that call to
+retrieve one result, including any error. Decode bundle items as base64.
+Use at most 16 ranges per bundle, 65,536 bytes per range and 192 KiB total.
+Use `{"op":"cancel","submission_id":"docs-1"}` to cancel unfinished work.
+On `storage_busy` back off and check status with the same ID. If admission
+was uncertain, replay the identical submission. Changed inputs conflict.
+Results expire after seven days and grant changes can revoke access earlier.
+An expired ID remains reserved. These receipts are separate from `get_result`.
 
 ## Execute autonomously and verify results
 

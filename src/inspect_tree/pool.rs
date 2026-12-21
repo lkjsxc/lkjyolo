@@ -1,14 +1,27 @@
 //! Dedicated threads isolate blocking filesystem calls from both Tokio pools.
 use super::*;
 use std::sync::mpsc;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
+use tokio::sync::oneshot;
 
 pub(super) const SLOTS: usize = 6;
 type Job = Box<dyn FnOnce() + Send>;
 
 pub(super) struct Pool {
-    slots: Arc<Semaphore>,
+    slots: Arc<Mutex<Vec<String>>>,
     jobs: mpsc::SyncSender<Job>,
+}
+
+pub(super) struct Permit {
+    slots: Arc<Mutex<Vec<String>>>,
+    owner: String,
+}
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        let mut slots = self.slots.lock().unwrap();
+        let i = slots.iter().position(|o| o == &self.owner).unwrap();
+        slots.swap_remove(i);
+    }
 }
 
 impl Pool {
@@ -29,18 +42,26 @@ impl Pool {
                 })?;
         }
         Ok(Self {
-            slots: Arc::new(Semaphore::new(SLOTS)),
+            slots: Arc::default(),
             jobs,
         })
     }
 
-    pub fn reserve(&self) -> Result<OwnedSemaphorePermit> {
-        self.slots.clone().try_acquire_owned().map_err(|_| Limit)
+    pub fn reserve(&self, owner: &str) -> Result<Permit> {
+        let mut slots = self.slots.lock().unwrap();
+        if slots.len() == SLOTS || slots.iter().filter(|o| *o == owner).count() >= 2 {
+            return Err(Limit);
+        }
+        slots.push(owner.into());
+        Ok(Permit {
+            slots: self.slots.clone(),
+            owner: owner.into(),
+        })
     }
 
     pub fn dispatch(
         &self,
-        permit: OwnedSemaphorePermit,
+        permit: Permit,
         run: impl FnOnce() -> Result<Value> + Send + 'static,
     ) -> Result<oneshot::Receiver<Result<Value>>> {
         let (tx, rx) = oneshot::channel();
@@ -59,6 +80,7 @@ impl Pool {
 pub(super) struct Grants {
     owner: String,
     workspace: String,
+    generation: u64,
     repos: BTreeMap<String, PathBuf>,
     common: BTreeMap<String, PathBuf>,
 }
@@ -74,6 +96,7 @@ impl Grants {
         Ok(Self {
             owner: access.owner_id.into(),
             workspace: access.workspace_id.into(),
+            generation: access.grant_generation,
             repos: access.repos.clone(),
             common: access.common_dirs.clone(),
         })
@@ -83,6 +106,7 @@ impl Grants {
         Access {
             owner_id: &self.owner,
             workspace_id: &self.workspace,
+            grant_generation: self.generation,
             repos: &self.repos,
             common_dirs: &self.common,
         }

@@ -13,7 +13,7 @@ fn byte(input: &mut impl Read) -> Result<u8> {
     Ok(bytes::<1>(input)?[0])
 }
 
-fn seek(file: &mut File, pos: u64) -> Result<()> {
+fn seek(file: &mut impl Seek, pos: u64) -> Result<()> {
     file.seek(SeekFrom::Start(pos)).map_err(|_| Unavailable)?;
     Ok(())
 }
@@ -130,7 +130,7 @@ impl Store {
         Ok(())
     }
 
-    fn find_pack(&mut self, oid: &str) -> Result<Option<(File, u64)>> {
+    fn find_pack(&mut self, oid: &str) -> Result<Option<(String, u64)>> {
         // Keep descriptors, not whole indexes. A refresh retains surviving
         // descriptors by immutable pack name and drops obsolete ones.
         for i in 0..self.packs.len() {
@@ -155,47 +155,52 @@ impl Store {
             }
             if let Some(pos) = pos {
                 let id = &self.packs[i].0;
-                let path = format!("objects/pack/pack-{id}.pack");
-                return Ok(self.file(&path)?.map(|f| (f, pos)));
+                return Ok(Some((id.clone(), pos)));
             }
         }
         Ok(None)
     }
 
     pub(super) fn packed(&mut self, oid: &str, limit: usize, depth: u8) -> Result<Object> {
-        // REF deltas keep the current pack open while resolving the base.
-        // OFS recursion reuses its descriptor.
-        if self.open_packs >= 12 {
-            #[cfg(test)]
-            crate::inspect_tree::tests::graphs::pause_read(
-                self.identity()[0],
-                self.packs.iter().filter(|(_, i)| i.is_some()).count(),
-                self.open_packs,
-            );
-            return Err(Limit);
-        }
-        let mut found = self.find_pack(oid)?;
-        if found.is_none() && !self.refreshed {
+        loop {
+            if let Some((id, pos)) = self.find_pack(oid)? {
+                if let Some(file) = self.open_packs.get(&id).cloned() {
+                    return self.entry(&mut &*file, pos, oid.len() / 2, limit, depth);
+                }
+                if self.open_packs.len() >= 12 {
+                    #[cfg(test)]
+                    crate::inspect_tree::tests::graphs::pause_read(
+                        self.identity()[0],
+                        self.packs.iter().filter(|(_, i)| i.is_some()).count(),
+                        self.open_packs.len(),
+                    );
+                    return Err(Limit);
+                }
+                if let Some(mut file) = self.file(&format!("objects/pack/pack-{id}.pack"))? {
+                    if !matches!(
+                        &bytes::<8>(&mut file)?,
+                        b"PACK\0\0\0\x02" | b"PACK\0\0\0\x03"
+                    ) {
+                        return Err(Unavailable);
+                    }
+                    let file = std::sync::Arc::new(file);
+                    self.open_packs.insert(id.clone(), file.clone());
+                    let result = self.entry(&mut &*file, pos, oid.len() / 2, limit, depth);
+                    self.open_packs.remove(&id);
+                    return result;
+                }
+            }
+            if self.refreshed {
+                return Err(Unavailable);
+            }
             self.refreshed = true;
             self.list_packs()?;
-            found = self.find_pack(oid)?;
         }
-        let (mut file, pos) = found.ok_or(Unavailable)?;
-        if !matches!(
-            &bytes::<8>(&mut file)?,
-            b"PACK\0\0\0\x02" | b"PACK\0\0\0\x03"
-        ) {
-            return Err(Unavailable);
-        }
-        self.open_packs += 1;
-        let result = self.entry(&mut file, pos, oid.len() / 2, limit, depth);
-        self.open_packs -= 1;
-        result
     }
 
     fn entry(
         &mut self,
-        file: &mut File,
+        file: &mut &File,
         pos: u64,
         width: usize,
         limit: usize,
@@ -243,7 +248,12 @@ impl Store {
                 } else {
                     let mut id = vec![0; width];
                     file.read_exact(&mut id).map_err(|_| Unavailable)?;
-                    self.object(&hex(&id), MAX_BLOB, depth + 1)?
+                    // REF recursion may seek this same descriptor, even through
+                    // another pack. Restore the delta stream before decoding.
+                    let resume = file.stream_position().map_err(|_| Unavailable)?;
+                    let base = self.object(&hex(&id), MAX_BLOB, depth + 1)?;
+                    seek(file, resume)?;
+                    base
                 };
                 let instructions = self.inflate(&mut decoder(file), n, MAX_BLOB)?;
                 return self.apply(base, &instructions, limit);
@@ -306,6 +316,6 @@ impl Store {
     }
 }
 
-fn decoder(file: &mut File) -> impl Read + '_ {
+fn decoder(file: &mut impl Read) -> impl Read + '_ {
     ZlibDecoder::new(BufReader::new(file.take(2 * MAX_BLOB as u64)))
 }

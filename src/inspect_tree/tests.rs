@@ -80,6 +80,7 @@ impl Repo {
         Access {
             owner_id: "alice",
             workspace_id: "ws",
+            grant_generation: 0,
             repos: &self.repos,
             common_dirs: &self.common_dirs,
         }
@@ -237,6 +238,10 @@ fn pages_replay_scopes_and_expiry() {
         },
         Access {
             workspace_id: "other",
+            ..r.access()
+        },
+        Access {
+            grant_generation: 1,
             ..r.access()
         },
         Access {
@@ -420,6 +425,7 @@ fn owner_count_bytes_and_global_isolation() {
     assert_eq!(cache.0.len(), 2);
     for n in 0..6 {
         let entry = Snapshot {
+            generation: 0,
             owner: n.to_string(),
             handle: n.to_string(),
             workspace: "ws".into(),
@@ -467,14 +473,30 @@ fn six_readers_while_head_moves() {
     let old = m["commit"].as_str().unwrap();
     let barrier = Barrier::new(7);
     thread::scope(|scope| {
-        for _ in 0..6 {
-            scope.spawn(|| {
-                barrier.wait();
-                for _ in 0..100 {
-                    let actual = r.call(&q);
-                    assert_eq!(actual, expected);
-                }
-            });
+        for owner in ["alice", "bob", "carol"] {
+            let access = Access {
+                owner_id: owner,
+                ..r.access()
+            };
+            let call = |v: &Value| r.reader.request(&access, v.to_string().as_bytes());
+            let pinned = call(
+                &json!({"op":"manifest","request_id":"pinned","repo":"repo","revision":old,"paths":["d/a"]}),
+            );
+            let input = bundle(&pinned, &[(0, 5)]).to_string();
+            for _ in 0..2 {
+                let (r, barrier, expected, input) = (&r, &barrier, &expected, input.clone());
+                scope.spawn(move || {
+                    let auth = Access {
+                        owner_id: owner,
+                        ..r.access()
+                    };
+                    barrier.wait();
+                    for _ in 0..100 {
+                        let actual = r.reader.request(&auth, input.as_bytes());
+                        assert_eq!(&actual, expected);
+                    }
+                });
+            }
         }
         barrier.wait();
         for oid in [old, &next].into_iter().cycle().take(10) {
@@ -686,3 +708,12 @@ fn git_multibyte_ofs_delta_matches_cat_file() {
 }
 
 pub(super) mod graphs;
+
+#[test]
+fn standalone_rejects_positional_request() {
+    let r = Repo::new("sha1");
+    assert_eq!(
+        r.call(&json!(["manifest", "m", "repo", "HEAD", ["b"]]))["code"],
+        "invalid"
+    );
+}

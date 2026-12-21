@@ -214,3 +214,32 @@ fn pack_rotation_retries_and_cached_indexes_survive_unlink() {
     fs::remove_file(pack).unwrap();
     assert!(matches!(before.blob(&f.target, 3), Err(Unavailable)));
 }
+
+#[test]
+fn deep_same_pack_ref_chain_reuses_descriptor() {
+    let mut f = Pack::new();
+    let mut pack = header(51);
+    let mut entries = BTreeMap::new();
+    entries.insert(oid(&[0]), 12u32);
+    append(&mut pack, 3, &[], &[0]);
+    for n in 1..=50u8 {
+        entries.insert(oid(&[n]), pack.len() as u32);
+        append(&mut pack, 7, &oid(&[n - 1]), &[1, 1, 1, n]);
+    }
+    let mut idx = b"\xfftOc\0\0\0\x02".to_vec();
+    for n in 0..=255 {
+        idx.extend((entries.keys().filter(|k| k[0] <= n).count() as u32).to_be_bytes());
+    }
+    for id in entries.keys() {
+        idx.extend(id);
+    }
+    idx.extend(vec![0; entries.len() * 4]);
+    for pos in entries.values() {
+        idx.extend(pos.to_be_bytes());
+    }
+    idx.extend([0; 40]);
+    fs::write(&f.pack, pack).unwrap();
+    fs::write(&f.idx, idx).unwrap();
+    f.target = store::hex(&oid(&[50]));
+    assert_eq!(f.read().unwrap(), [50]);
+}

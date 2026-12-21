@@ -1,6 +1,8 @@
-//! Stateless Streamable HTTP gateway. Coder credentials never reach the workspace,
+//! Streamable HTTP gateway. Coder credentials never reach the workspace,
 //! disk, process arguments, receipts or logs. The upstream is the same OAuth resource.
+mod inspection;
 use crate::bootstrap::Bootstrap;
+use crate::inspect_tree::dag::InspectionConfig;
 use crate::{
     VERSION, mcp,
     routing::{Identity, OwnedWorkspaces, Routing, verify_owner},
@@ -15,6 +17,7 @@ use axum::{
     routing::{get, post},
 };
 use base64::Engine as _;
+use inspection::Inspection;
 use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -55,6 +58,8 @@ pub struct Config {
     pub public_origin: String,
     #[serde(default = "default_permit_limit")]
     pub permit_limit: usize,
+    #[serde(default)]
+    pub inspection: Option<InspectionConfig>,
     #[serde(flatten)]
     pub backend: BackendConfig,
 }
@@ -101,6 +106,7 @@ pub struct Server {
     origin: String,
     authority: String,
     backend: Backend,
+    inspection: Option<Inspection>,
     versions: WorkspaceVersions,
     admission: Arc<Admission>,
 }
@@ -205,9 +211,9 @@ impl Admission {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn try_acquire(self: &Arc<Self>) -> std::result::Result<Permit, Refusal> {
+    fn try_acquire(self: &Arc<Self>, reserve: usize) -> std::result::Result<Permit, Refusal> {
         let mut state = self.lock();
-        if state.holders.len() >= self.limit {
+        if state.holders.len() >= self.limit - reserve {
             state.refusals = state.refusals.saturating_add(1);
             let now = Instant::now();
             let holders = state
@@ -288,6 +294,7 @@ impl Permit {
             "apply_patch" => "apply_patch",
             "list_sessions" => "list_sessions",
             "get_result" => "get_result",
+            "inspect_dag" => "inspect_dag",
             _ => "request",
         };
         if let Some(holder) = self.admission.lock().holders.get_mut(&self.id) {
@@ -423,6 +430,16 @@ impl Server {
         Ok(Self {
             origin,
             authority,
+            inspection: config
+                .inspection
+                .map(|c| {
+                    Inspection::new(
+                        c,
+                        config.permit_limit,
+                        matches!(backend, Backend::Local { .. }),
+                    )
+                })
+                .transpose()?,
             backend,
             versions: WorkspaceVersions::default(),
             admission: Arc::new(Admission::new(config.permit_limit)),
@@ -467,6 +484,7 @@ impl Server {
     }
 
     fn call(&self, bearer: &str, identity: &Identity, name: &str, args: Value) -> Result<Value> {
+        ensure!(name != "inspect_dag", "Use the gateway inspection service");
         mcp::validate(name, &args)?;
         match &self.backend {
             Backend::Local { state, .. } => mcp::call(state, name, args),
@@ -495,31 +513,7 @@ impl Server {
                         workspace.clone()
                     }
                     Routing::Owned(_) => {
-                        let listed = upstream_call(
-                            client,
-                            upstream,
-                            bearer,
-                            "coder_list_workspaces",
-                            json!({"owner":"me"}),
-                        )?;
-                        ensure!(
-                            listed["isError"] != true,
-                            "Could not list your Coder workspaces"
-                        );
-                        let id = routing.select(identity, &upstream_body(&listed))?;
-                        let inspected = upstream_call(
-                            client,
-                            upstream,
-                            bearer,
-                            "coder_get_workspace",
-                            json!({"workspace_id":id}),
-                        )?;
-                        ensure!(
-                            inspected["isError"] != true,
-                            "Could not verify your Coder workspace"
-                        );
-                        verify_owner(identity, &id, &upstream_body(&inspected))?;
-                        id
+                        owned_workspace(client, upstream, bearer, identity, routing)?
                     }
                 };
                 let payload = base64::engine::general_purpose::STANDARD.encode(serde_json::to_vec(
@@ -555,6 +549,52 @@ impl Server {
             }
         }
     }
+}
+
+fn checked_workspace(
+    client: &Client,
+    upstream: &str,
+    bearer: &str,
+    identity: &Identity,
+    id: &str,
+) -> Result<Value> {
+    let inspected = upstream_call(
+        client,
+        upstream,
+        bearer,
+        "coder_get_workspace",
+        json!({"workspace_id":id}),
+    )?;
+    ensure!(
+        inspected["isError"] != true,
+        "Could not verify your Coder workspace"
+    );
+    let body = upstream_body(&inspected);
+    verify_owner(identity, id, &body)?;
+    Ok(body)
+}
+
+fn owned_workspace(
+    client: &Client,
+    upstream: &str,
+    bearer: &str,
+    identity: &Identity,
+    routing: &Routing,
+) -> Result<String> {
+    let listed = upstream_call(
+        client,
+        upstream,
+        bearer,
+        "coder_list_workspaces",
+        json!({"owner":"me"}),
+    )?;
+    ensure!(
+        listed["isError"] != true,
+        "Could not list your Coder workspaces"
+    );
+    let id = routing.select(identity, &upstream_body(&listed))?;
+    checked_workspace(client, upstream, bearer, identity, &id)?;
+    Ok(id)
 }
 
 fn upstream_body(result: &Value) -> Value {
@@ -788,6 +828,29 @@ pub fn validate_protocol(headers: &HeaderMap, request: &Value) -> Result<&'stati
     Ok(version)
 }
 
+async fn read_request(
+    body: axum::body::Body,
+) -> std::result::Result<(axum::body::Bytes, Value), Response> {
+    let bytes = match tokio::time::timeout(Duration::from_secs(15), to_bytes(body, MAX_BODY)).await
+    {
+        Ok(Ok(b)) => b,
+        Ok(Err(_)) => return Err(StatusCode::PAYLOAD_TOO_LARGE.into_response()),
+        Err(_) => return Err(StatusCode::REQUEST_TIMEOUT.into_response()),
+    };
+    let request: Value = match serde_json::from_slice(&bytes) {
+        Ok(v) => v,
+        Err(_) => {
+            return Err(error(
+                StatusCode::BAD_REQUEST,
+                Value::Null,
+                -32700,
+                "Invalid JSON",
+            ));
+        }
+    };
+    Ok((bytes, request))
+}
+
 async fn handle(State(server): State<Arc<Server>>, request: Request) -> Response {
     let (parts, body) = request.into_parts();
     let headers = parts.headers;
@@ -805,7 +868,29 @@ async fn handle(State(server): State<Arc<Server>>, request: Request) -> Response
         server.admission.stages.auth_denied.fetch_add(1, Relaxed);
         return unauthorized(&server);
     };
-    let permit = match server.admission.try_acquire() {
+    // Classify only for admission. Never use a caller claim for identity.
+    // Bound pre-authentication body reads separately when controls are enabled.
+    let mut body = Some(body);
+    let (parsed, reserve) = if let Some(inspection) = &server.inspection {
+        let Ok(_reader) = inspection.ingress.try_acquire() else {
+            return StatusCode::TOO_MANY_REQUESTS.into_response();
+        };
+        let pair = match read_request(body.take().unwrap()).await {
+            Ok(pair) => pair,
+            Err(response) => return response,
+        };
+        let req = &pair.1;
+        let control = req["method"] == "tools/call"
+            && req["params"]["name"] == "inspect_dag"
+            && matches!(
+                req["params"]["arguments"]["op"].as_str(),
+                Some("status" | "cancel")
+            );
+        (Some(pair), usize::from(!control))
+    } else {
+        (None, 0)
+    };
+    let permit = match server.admission.try_acquire(reserve) {
         Ok(permit) => permit,
         Err(refusal) => return refusal.respond(),
     };
@@ -868,15 +953,12 @@ async fn handle(State(server): State<Arc<Server>>, request: Request) -> Response
             "Accept must list both application/json and text/event-stream",
         );
     }
-    let bytes = match tokio::time::timeout(Duration::from_secs(15), to_bytes(body, MAX_BODY)).await
-    {
-        Ok(Ok(b)) => b,
-        Ok(Err(_)) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
-        Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),
-    };
-    let request: Value = match serde_json::from_slice(&bytes) {
-        Ok(v) => v,
-        Err(_) => return error(StatusCode::BAD_REQUEST, Value::Null, -32700, "Invalid JSON"),
+    let (bytes, request) = match parsed {
+        Some(pair) => pair,
+        None => match read_request(body.unwrap()).await {
+            Ok(pair) => pair,
+            Err(response) => return response,
+        },
     };
     let id = request.get("id").cloned().unwrap_or(Value::Null);
     if request["jsonrpc"] != "2.0"
@@ -955,46 +1037,53 @@ async fn handle(State(server): State<Arc<Server>>, request: Request) -> Response
                 return error(StatusCode::OK, id, -32602, &e.to_string());
             }
             permit.set_tool(&name);
-            // Assign the ID here, before forwarding, so a transport failure
-            // can still name the ID the client must recover with.
-            let mut assigned = None;
-            if matches!(
-                name.as_str(),
-                "exec_command" | "write_stdin" | "apply_patch"
-            ) && args.get("request_id").is_none()
-            {
-                let fresh = uuid::Uuid::new_v4().simple().to_string();
-                args["request_id"] = json!(fresh);
-                assigned = Some(fresh);
-            }
-            let call_server = server.clone();
-            // Move the permit into the blocking task: client disconnect cannot
-            // release capacity while the upstream call is still in flight.
-            match tokio::task::spawn_blocking(move || {
-                let _permit = permit;
-                // Count here even if the HTTP client drops the response.
-                let stages = &call_server.admission.stages;
-                stages.dispatch.fetch_add(1, Relaxed);
-                let reply = call_server.call(&bearer, &identity, &name, args)?;
-                if reply["isError"] != true
-                    && !matches!(
-                        reply["status"].as_str(),
-                        Some("error" | "unknown" | "queued" | "running")
-                    )
+            if name == "inspect_dag" {
+                let Some(action) = inspection::parse(&bytes) else {
+                    return error(StatusCode::OK, id, -32602, "Invalid inspection arguments");
+                };
+                mcp::wrapped(server.inspect(bearer, identity, action, permit).await)
+            } else {
+                // Assign the ID here, before forwarding, so a transport failure
+                // can still name the ID the client must recover with.
+                let mut assigned = None;
+                if matches!(
+                    name.as_str(),
+                    "exec_command" | "write_stdin" | "apply_patch"
+                ) && args.get("request_id").is_none()
                 {
-                    stages.receipt_success.fetch_add(1, Relaxed);
+                    let fresh = uuid::Uuid::new_v4().simple().to_string();
+                    args["request_id"] = json!(fresh);
+                    assigned = Some(fresh);
                 }
-                Ok::<_, anyhow::Error>(reply)
-            })
-            .await
-            {
-                Ok(Ok(value)) => mcp::wrapped(value),
-                Ok(Err(e)) => mcp::wrapped(
-                    json!({"isError":true,"request_id":assigned,"error":e.to_string(),"next":"Use get_result with the original request_id after a transport error. Do not repeat uncertain mutations with a new ID."}),
-                ),
-                Err(_) => mcp::wrapped(
-                    json!({"isError":true,"error":"Worker unavailable; recover by original request_id"}),
-                ),
+                let call_server = server.clone();
+                // Move the permit into the blocking task: client disconnect cannot
+                // release capacity while the upstream call is still in flight.
+                match tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    // Count here even if the HTTP client drops the response.
+                    let stages = &call_server.admission.stages;
+                    stages.dispatch.fetch_add(1, Relaxed);
+                    let reply = call_server.call(&bearer, &identity, &name, args)?;
+                    if reply["isError"] != true
+                        && !matches!(
+                            reply["status"].as_str(),
+                            Some("error" | "unknown" | "queued" | "running")
+                        )
+                    {
+                        stages.receipt_success.fetch_add(1, Relaxed);
+                    }
+                    Ok::<_, anyhow::Error>(reply)
+                })
+                .await
+                {
+                    Ok(Ok(value)) => mcp::wrapped(value),
+                    Ok(Err(e)) => mcp::wrapped(
+                        json!({"isError":true,"request_id":assigned,"error":e.to_string(),"next":"Use get_result with the original request_id after a transport error. Do not repeat uncertain mutations with a new ID."}),
+                    ),
+                    Err(_) => mcp::wrapped(
+                        json!({"isError":true,"error":"Worker unavailable; recover by original request_id"}),
+                    ),
+                }
             }
         }
         _ => {
@@ -1113,7 +1202,7 @@ mod tests {
             assert!(Server::new(local_config(&dir, Some(limit))).is_err());
         }
         let server = Server::new(local_config(&dir, Some(3))).unwrap();
-        let permit = server.admission.try_acquire().ok().unwrap();
+        let permit = server.admission.try_acquire(0).ok().unwrap();
         permit.authenticated(&Identity {
             id: TEST_LEGACY.into(),
         });
@@ -1189,10 +1278,10 @@ mod tests {
         let server = Arc::new(Server::new(local_config(&dir, Some(2))).unwrap());
         let app = router(server.clone());
         tokio::runtime::Runtime::new().unwrap().block_on(async {
-            let active = server.admission.try_acquire().ok().unwrap();
+            let active = server.admission.try_acquire(0).ok().unwrap();
             active.authenticated(&Identity { id: TEST_ID.into() });
             active.set_tool("exec_command");
-            let pending = server.admission.try_acquire().ok().unwrap();
+            let pending = server.admission.try_acquire(0).ok().unwrap();
             // A blocking task owns the slot even if its async observer goes away.
             let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
             let (release_tx, release_rx) = std::sync::mpsc::channel();
@@ -1271,6 +1360,7 @@ mod tests {
         let server = Arc::new(Server {
             origin: "http://localhost".into(),
             authority: "localhost".into(),
+            inspection: None,
             versions: WorkspaceVersions::default(),
             admission: Arc::new(Admission::new(1)),
             backend: Backend::Coder {
@@ -1410,6 +1500,7 @@ mod tests {
         let server = Server {
             origin: "https://coder.example.com".into(),
             authority: "coder.example.com".into(),
+            inspection: None,
             versions: WorkspaceVersions::default(),
             admission: Arc::new(Admission::new(1)),
             backend: Backend::Coder {
@@ -1492,7 +1583,9 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let mock = std::thread::spawn(move || {
             let mut executions = Vec::new();
-            for _ in 0..33 {
+            // Ordinary calls use 33 exchanges. Three inspections each
+            // authenticate, list and verify ownership without a shell call.
+            for _ in 0..60 {
                 let (mut socket, _) = listener.accept().unwrap();
                 socket
                     .set_read_timeout(Some(Duration::from_secs(5)))
@@ -1570,9 +1663,21 @@ mod tests {
             }
             assert_eq!(executions, vec![AWORK.to_owned(), BWORK.to_owned()]);
         });
+        let dir = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+        let grant = json!({"workspace_id":AWORK,"grant_generation":1,"repos":{"demo":dir.path()}});
+        let inspection = Inspection::new(
+            serde_json::from_value(json!({
+                "state":dir.path().join("inspection"),"owners":{(ALICE):grant,(BOB):grant}
+            }))
+            .unwrap(),
+            default_permit_limit(),
+            false,
+        )
+        .unwrap();
         let server = Server {
             origin: "https://coder.example.com".into(),
             authority: "coder.example.com".into(),
+            inspection: Some(inspection),
             versions: WorkspaceVersions::default(),
             admission: Arc::new(Admission::new(default_permit_limit())),
             backend: Backend::Coder {
@@ -1614,6 +1719,27 @@ mod tests {
                 .to_string()
                 .contains("ownership")
         );
+        let server = Arc::new(server);
+        let app = router(server.clone());
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            use tower::ServiceExt;
+            // Only Alice owns the pinned workspace. Bob either selects an
+            // unpinned workspace or receives a foreign one in the mock list.
+            for token in ["alice-credential","bob-credential","foreign-list-credential"] {
+                let mut request = test_request(token,"tools/call",json!({
+                    "name":"inspect_dag","arguments":{"op":"submit","submission_id":"same-id","nodes":[
+                    {"op":"manifest","id":"m","depends_on":[],"repo":"demo","revision":"HEAD","paths":["file"]}]}
+                }));
+                request.headers_mut().insert("host","coder.example.com".parse().unwrap());
+                let reply = response_json(app.clone().oneshot(request).await.unwrap()).await;
+                let page = &reply["result"]["structuredContent"];
+                if token == "alice-credential" {
+                    assert_eq!(page["status"], "running", "{reply}");
+                } else {
+                    assert_eq!(page["code"], "unavailable", "{reply}");
+                }
+            }
+        });
         mock.join().unwrap();
     }
 }

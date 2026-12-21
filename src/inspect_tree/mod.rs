@@ -41,6 +41,7 @@ enum Error {
     Conflict,
     Missing,
     Unavailable,
+    Retry,
     Limit,
     Expired,
     Changed(Vec<String>),
@@ -53,6 +54,7 @@ impl Error {
             Conflict => "conflict",
             Invalid => "invalid",
             Missing => "missing",
+            Retry => return json!({"status":"error","code":"storage_busy","retryable":true}),
             Unavailable => "unavailable",
             Limit => "limit",
             Expired => "expired",
@@ -143,6 +145,7 @@ struct Snapshot {
     handle: String,
     owner: String,
     workspace: String,
+    generation: u64,
     repo: String,
     directory: [(u64, u64); 3],
     commit: String,
@@ -158,6 +161,7 @@ struct Snapshot {
 pub struct Access<'a> {
     pub owner_id: &'a str,
     pub workspace_id: &'a str,
+    pub grant_generation: u64,
     pub repos: &'a BTreeMap<String, PathBuf>,
     /// Optional exact Git common directory for each linked repository alias.
     pub common_dirs: &'a BTreeMap<String, PathBuf>,
@@ -255,7 +259,7 @@ impl Inspector {
         if line.len() > INPUT {
             return Err(Limit);
         }
-        let permit = self.pool.reserve()?;
+        let permit = self.pool.reserve(access.owner_id)?;
         let grants = pool::Grants::copy(access)?;
         let core = self.core.clone();
         let line = line.to_owned();
@@ -283,7 +287,8 @@ impl Inspector {
 
 impl Core {
     fn run(&self, access: &Access<'_>, line: &[u8]) -> Result<Value> {
-        let request: Request = serde_json::from_slice(line).map_err(|_| Invalid)?;
+        let MapObject(request): MapObject<Request> =
+            serde_json::from_slice(line).map_err(|_| Invalid)?;
         let id = match &request {
             Request::Manifest { request_id, .. }
             | Request::Bundle { request_id, .. }
@@ -446,6 +451,7 @@ impl Core {
             handle: URL_SAFE_NO_PAD.encode(token),
             owner: access.owner_id.into(),
             workspace: access.workspace_id.into(),
+            generation: access.grant_generation,
             repo,
             directory: store.identity(),
             commit,
@@ -469,6 +475,7 @@ impl Core {
                 s.handle == handle
                     && s.owner == access.owner_id
                     && s.workspace == access.workspace_id
+                    && s.generation == access.grant_generation
             })
             .cloned()
             .ok_or(Unavailable)?;
@@ -624,6 +631,7 @@ pub fn serve(
         common_dirs: &common_dirs,
         owner_id: owner,
         workspace_id: workspace,
+        grant_generation: 0,
         repos: &repos,
     };
     let inspector = Inspector::new()?;

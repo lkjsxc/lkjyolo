@@ -25,6 +25,7 @@ fn server(dir: &tempfile::TempDir) -> Arc<Server> {
             listen: "127.0.0.1:0".parse().unwrap(),
             public_origin: "http://localhost".into(),
             permit_limit: 16,
+            inspection: None,
             backend: BackendConfig::Local {
                 state: dir.path().join("state"),
                 token_file: token,
@@ -76,7 +77,7 @@ fn http_auth_origin_protocol_and_no_notification_execution() {
         let response=app.clone().oneshot(request(rpc("tools/list",json!({})),Some(TOKEN))).await.unwrap();
         let value=decode(response).await;
         let tools=value["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(),6);
+        assert_eq!(tools.len(),7);
         assert_eq!(tools[0]["annotations"]["readOnlyHint"],false);
         let mutation=json!({"jsonrpc":"2.0","method":"tools/call","params":{"name":"exec_command","arguments":{"request_id":"should-not-run","cmd":"touch /tmp/should-not-run"}}});
         assert_eq!(app.clone().oneshot(request(mutation,Some(TOKEN))).await.unwrap().status(),StatusCode::BAD_REQUEST);
@@ -330,11 +331,16 @@ fn authenticated_discovery_distinguishes_filtered_and_stale_offers() {
             current["inventory"]["protocol_versions"],
             json!(mcp::VERSIONS)
         );
-        assert_eq!(current["inventory"]["tools"].as_object().unwrap().len(), 6);
+        assert_eq!(current["inventory"]["tools"].as_object().unwrap().len(), 7);
         let mut reordered = tools.clone();
         reordered[0]["inputSchema"]["properties"]["cmd"]["description"] = json!("new wording");
         reordered.as_array_mut().unwrap().reverse();
         assert_eq!(mcp::contract(&reordered), current);
+        let mut changed_graph = tools.clone();
+        let dag = changed_graph.as_array_mut().unwrap().iter_mut()
+            .find(|tool| tool["name"]=="inspect_dag").unwrap();
+        dag["inputSchema"]["properties"]["nodes"]["items"]["oneOf"][1]["properties"]["ranges"]["items"]["properties"]["length"]["maximum"] = json!(32768);
+        assert_ne!(mcp::contract(&changed_graph)["fingerprint"], current["fingerprint"]);
         let mut filtered = tools.clone();
         filtered
             .as_array_mut()

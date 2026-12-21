@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use std::path::Path;
 
 pub const VERSIONS: &[&str] = &["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26"];
-pub const INSTRUCTIONS: &str = "lkjyolo is a remote shell and file API for one persistent Linux workspace, meant for clients that have no shell of their own. An agent that already runs inside this workspace (for example Codex) has no need for it. Commands run as the workspace user with its OS permissions, sudo, Docker, network and existing GitHub login; the server adds no allowlist or approval prompt. Before editing a repository, check its git status and AGENTS.md. Do not restart or reconfigure running services, and do not print or copy credential files, unless the user asked for that. request_id is optional and server-assigned when omitted; it is returned in every result. After a disconnect call get_result with the ID (or resend the same ID and arguments); never repeat an unknown mutation under a new ID. Result fields: status=done means a response was saved, so check exit_code for success; a session_id means the process is still running (continue with write_stdin; list_sessions finds a forgotten one); queued/running means poll get_result; Default commands return separate stdout/stderr, exit_code (null on signal), signal, duration_ms, truncated flags and stdout_ref/stderr_ref byte ranges for read_file; cross-stream interleaving order is not guaranteed. tty=true uses merged terminal output in output/output_ref instead; its signal and total duration are unavailable (null). Processes survive disconnects. Workspace/container restarts lose processes; an external engine restart loses only terminal sessions. Native supervisor loss is an unknown outcome and may leave children alive. Explanation-only requests need no execution.";
+pub const INSTRUCTIONS: &str = "lkjyolo is a remote shell and file API for one persistent Linux workspace, meant for clients that have no shell of their own. An agent that already runs inside this workspace (for example Codex) has no need for it. Commands run as the workspace user with its OS permissions, sudo, Docker, network and existing GitHub login; the server adds no allowlist or approval prompt. Before editing a repository, check its git status and AGENTS.md. Do not restart or reconfigure running services, and do not print or copy credential files, unless the user asked for that. request_id is optional and server-assigned when omitted; it is returned in every result. After a disconnect call get_result with the ID (or resend the same ID and arguments); never repeat an unknown mutation under a new ID. Result fields: status=done means a response was saved, so check exit_code for success; a session_id means the process is still running (continue with write_stdin; list_sessions finds a forgotten one); queued/running means poll get_result; Default commands return separate stdout/stderr, exit_code (null on signal), signal, duration_ms, truncated flags and stdout_ref/stderr_ref byte ranges for read_file; cross-stream interleaving order is not guaranteed. tty=true uses merged terminal output in output/output_ref instead; its signal and total duration are unavailable (null). Processes survive disconnects. Workspace/container restarts lose processes; an external engine restart loses only terminal sessions. Native supervisor loss is an unknown outcome and may leave children alive. For committed files on configured aliases use inspect_dag with its own submission_id and status recovery. Explanation-only requests need no execution.";
 
 fn string(description: &str) -> Value {
     json!({"type":"string","description":description})
@@ -23,6 +23,40 @@ fn tool(
 ) -> Value {
     json!({"name":name,"description":description,"inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false},"annotations":{"readOnlyHint":read_only,"destructiveHint":!read_only,"idempotentHint":read_only,"openWorldHint":true}})
 }
+fn inspection_tool() -> Value {
+    let id = json!({"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_.-]{0,119}$"});
+    let paths = json!({"type":"string","minLength":1,"maxLength":256,"description":"Relative regular file in the commit, up to 256 UTF-8 bytes."});
+    let deps = json!({"type":"array","maxItems":5,"uniqueItems":true,"items":id});
+    let manifest = json!({"type":"object","additionalProperties":false,
+        "required":["op","id","depends_on","repo","revision","paths"],
+        "properties":{"op":{"const":"manifest","type":"string"},"id":id,"depends_on":deps,
+            "repo":id,"revision":{"type":"string","pattern":"^(HEAD|[0-9a-f]{40}|[0-9a-f]{64})$"},
+            "paths":{"type":"array","minItems":1,"maxItems":64,"uniqueItems":true,"items":paths}}});
+    let range = json!({"type":"object","additionalProperties":false,"required":["path","offset","length"],
+        "properties":{"path":paths,"offset":{"type":"integer","minimum":0,"maximum":4194304},
+            "length":{"type":"integer","minimum":1,"maximum":65536}}});
+    let bundle = json!({"type":"object","additionalProperties":false,
+        "required":["op","id","depends_on","manifest","ranges"],
+        "properties":{"op":{"const":"bundle","type":"string"},"id":id,"depends_on":deps,
+            "manifest":id,"ranges":{"type":"array","minItems":1,"maxItems":16,"items":range}}});
+    let mut def = tool(
+        "inspect_dag",
+        "Inspect committed regular Git files by configured repository alias. Submit 1-6 read-only nodes with a stable submission_id. A bundle names a direct manifest dependency and reads up to 192 KiB in base64. Use status with the same ID after disconnect and add a returned cursor for one saved result. Cancel stops unfinished reads only. No shell, dirty files or path grants. Unconfigured access returns unavailable.",
+        json!({"op":{"type":"string","enum":["submit","status","cancel"]},"submission_id":id,
+            "nodes":{"type":"array","minItems":1,"maxItems":6,"items":{"type":"object","oneOf":[manifest,bundle]}},
+            "cursor":{"type":"string","minLength":36,"maxLength":36}}),
+        &["op", "submission_id"],
+        true,
+    );
+    def["inputSchema"]["oneOf"] = json!([
+        {"properties":{"op":{"const":"submit"},"cursor":false},"required":["nodes"]},
+        {"properties":{"op":{"const":"status"},"nodes":false}},
+        {"properties":{"op":{"const":"cancel"},"nodes":false,"cursor":false}}
+    ]);
+    def["annotations"]["openWorldHint"] = json!(false);
+    def
+}
+
 pub fn tools() -> Value {
     let id = string(
         "Optional operation ID (letters, digits, . _ -; up to 120). Omit it and the server assigns one and returns it. Set your own only when you may need to recover this call: after a transport failure resend the same ID and arguments, or call get_result with it. Never retry uncertain work under a different ID.",
@@ -69,7 +103,8 @@ pub fn tools() -> Value {
             json!({"request_id":string("Previously submitted operation ID"),"limit":integer(20,1,100),"mode":{"type":"string","enum":["capabilities"]},"expected_fingerprint":{"type":"string","pattern":"^[0-9a-f]{64}$","description":"Lowercase SHA-256, only for mode=capabilities."}}),
             &[],
             true
-        )
+        ),
+        inspection_tool()
     ])
 }
 
@@ -380,8 +415,9 @@ pub fn validate(name: &str, args: &Value) -> Result<()> {
                 crate::journal::validate_id(&id)?;
             }
         }
+        "inspect_dag" => crate::inspect_tree::dag::Action::validate(args)?,
         _ => bail!(
-            "Unknown tool: {name}. Available tools: exec_command, write_stdin, list_sessions, read_file, apply_patch, get_result"
+            "Unknown tool: {name}. Available tools: exec_command, write_stdin, list_sessions, read_file, apply_patch, get_result, inspect_dag"
         ),
     }
     Ok(())
@@ -495,6 +531,7 @@ pub fn call(state: &Path, name: &str, args: Value) -> Result<Value> {
                 return Ok(json!({"requests":rows}));
             }
         }
+        "inspect_dag" => bail!("Inspection requires authenticated gateway grants"),
         _ => unreachable!(),
     };
     Ok(flatten(receipt))
