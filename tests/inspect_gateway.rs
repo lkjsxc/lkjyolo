@@ -552,3 +552,108 @@ fn blocked_control_calls_time_out_without_releasing_slots_early() {
     assert!(start.elapsed() < Duration::from_secs(6));
     assert_eq!(h.wait("unknown")["code"], "unavailable");
 }
+
+#[test]
+fn enabled_discovery_and_capabilities_match_the_full_contract() {
+    let f = Fixture::new();
+    let h = f.start(1, 8);
+    let request = |method: &str, params: Value| {
+        h.post(
+            TOKEN,
+            json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}).to_string(),
+        )
+        .json::<Value>()
+        .unwrap()["result"]
+            .clone()
+    };
+    let mut tools = request("tools/list", json!({}))["tools"].clone();
+    assert_eq!(tools, mcp::tools());
+    let fingerprint = &mcp::contract(&tools)["fingerprint"];
+    let probe = request(
+        "tools/call",
+        json!({"name":"get_result","arguments":{"mode":"capabilities","expected_fingerprint":fingerprint}}),
+    );
+    assert_eq!(probe["structuredContent"]["compatibility"], "match");
+    assert_eq!(probe["structuredContent"]["fingerprint"], *fingerprint);
+
+    let dag = tools
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|tool| tool["name"] == "inspect_dag")
+        .unwrap();
+    let schema = &mut dag["inputSchema"];
+    assert!(schema.get("oneOf").is_none() && schema.get("anyOf").is_none());
+    let item = &mut schema["properties"]["nodes"]["items"];
+    assert!(item.get("oneOf").is_none());
+    let bundle = &mut item["anyOf"][1];
+    assert_eq!(bundle["additionalProperties"], false);
+    bundle["properties"]["ranges"]["items"]["properties"]["length"]["maximum"] = json!(32768);
+    assert_ne!(mcp::contract(&tools)["fingerprint"], *fingerprint);
+}
+
+#[test]
+fn strict_calls_share_compact_receipts_and_reject_invalid_variants() {
+    let f = Fixture::new();
+    let h = f.start(1, 8);
+    let compact = graph("run", "small");
+    let mut submit = compact.clone();
+    submit["cursor"] = Value::Null;
+    let mut status = json!({"op":"status","submission_id":"run","nodes":null,"cursor":null});
+    let cancel = json!({"op":"cancel","submission_id":"run","nodes":null,"cursor":null});
+    let reject = |body: String| {
+        let response = h.post(TOKEN, body.clone()).json::<Value>().unwrap();
+        assert_eq!(response["error"]["code"], -32602, "{body}: {response}");
+    };
+    let nodes = &submit["nodes"];
+    let cursor = "a".repeat(36);
+    for invalid in [
+        json!({"op":"unknown","submission_id":"run"}),
+        json!({"op":{"status":null},"submission_id":"run"}),
+        json!({"op":"submit","submission_id":"run"}),
+        json!({"op":"submit","submission_id":"run","nodes":null,"cursor":null}),
+        json!({"op":"submit","submission_id":"run","nodes":nodes,"cursor":cursor}),
+        json!({"op":"status","submission_id":"run","nodes":nodes}),
+        json!({"op":"status","submission_id":"run","nodes":null}),
+        json!({"op":"status","submission_id":"run","cursor":"short"}),
+        json!({"op":"cancel","submission_id":"run","nodes":nodes}),
+        json!({"op":"cancel","submission_id":"run","nodes":null,"cursor":cursor}),
+    ] {
+        reject(rpc(invalid).to_string());
+    }
+    for valid in [&submit, &status, &cancel] {
+        let mut bad = valid.clone();
+        bad.as_object_mut().unwrap().remove("submission_id");
+        reject(rpc(bad).to_string());
+        let mut bad = valid.clone();
+        bad["extra"] = Value::Null;
+        reject(rpc(bad).to_string());
+        reject(
+            rpc(valid.clone())
+                .to_string()
+                .replace(r#""cursor":"#, r#""cursor":null,"cursor":"#),
+        );
+    }
+    for (i, missing, foreign) in [(0, "repo", "ranges"), (1, "manifest", "paths")] {
+        let mut bad = submit.clone();
+        bad["nodes"][i].as_object_mut().unwrap().remove(missing);
+        reject(rpc(bad).to_string());
+        let mut bad = submit.clone();
+        bad["nodes"][i][foreign] = nodes[1 - i][foreign].clone();
+        reject(rpc(bad).to_string());
+        let field = format!(r#""{missing}":"#);
+        reject(
+            rpc(submit.clone())
+                .to_string()
+                .replace(&field, &format!(r#"{field}"other",{field}"#)),
+        );
+    }
+    assert_eq!(h.call(submit)["status"], "running");
+    let page = h.wait("run");
+    assert_eq!(page["status"], "done");
+    assert_eq!(h.call(compact), page);
+    assert_eq!(h.call(status.clone()), page);
+    status["cursor"] = page["nodes"][1]["cursor"].clone();
+    assert_eq!(h.call(status)["result"]["items"][0]["base64"], "aGVsbG8=");
+    assert_eq!(h.call(cancel), page);
+}

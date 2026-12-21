@@ -7,8 +7,8 @@ small graphs of manifest and bundle reads with durable receipts.
 
 ## Gateway configuration
 
-The `inspect_dag` MCP schema is always advertised. Without `inspection`,
-calls return `unavailable`. Add an explicit section to the gateway config
+Without `inspection`, the gateway omits `inspect_dag` from `tools/list`
+and direct calls return `unavailable`. Add an explicit section to the gateway config
 to enable the tool. This example fragment uses the local backend.
 
 ```json
@@ -63,6 +63,15 @@ before retrieving that result. Cancel only when the remaining work is unwanted.
 {"op":"status","submission_id":"sample","cursor":"<node cursor>"}
 {"op":"cancel","submission_id":"sample"}
 ```
+
+The gateway requires `nodes` for submit and accepts a cursor only for
+status. The discovery schema lists both fields as optional and describes
+manifest and bundle as separate closed objects under the node's `anyOf`.
+The gateway checks the operation, field combinations, duplicates and graph
+constraints. For clients that require every property, send all four fields
+and set unused ones to `null`. For example, a status poll becomes
+`{"op":"status","submission_id":"sample","nodes":null,"cursor":null}`.
+For compact calls, omit unused fields as shown above.
 
 ### Capacity and timeouts
 

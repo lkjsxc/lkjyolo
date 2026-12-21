@@ -55,7 +55,7 @@ For a known repository, inspect its Git status and applicable `AGENTS.md` before
 editing. If no repository is identified, use `read_file` on the workspace root
 and ask only for details still needed to identify the target.
 
-## Seven direct tools
+## Six direct tools and optional Git inspection
 
 | Tool | Use |
 | --- | --- |
@@ -65,14 +65,15 @@ and ask only for details still needed to identify the target.
 | `apply_patch` | Create, replace, or delete text files after verifying their previous SHA-256 hashes. |
 | `list_sessions` | List sessions started by `exec_command` with their command, workdir and last known status; use it to find a background job after losing its `session_id`. |
 | `get_result` | Retrieve a saved receipt by `request_id`, or omit the ID to list recent requests. |
-| `inspect_dag` | Read committed Git files by configured alias and recover saved results by `submission_id`. |
+| `inspect_dag` | When enabled, read committed Git files by configured alias and recover saved results by `submission_id`. |
 
 For missing or stale actions, check the host binding and the tools actually
 offered in this turn. If available, call `get_result(mode="capabilities")`.
 This authenticated check runs no workspace commands and reads no history.
 Pass the `fingerprint` from the packaged `references/tool-contract.json` as
-`expected_fingerprint` to compare the package with the gateway. A match leaves
-host filtering possible. The last observed workspace version may be null.
+`expected_fingerprint` to compare the package with the gateway. The package includes
+`inspect_dag`. A six-tool gateway with inspection disabled will report a
+mismatch. A match leaves host filtering possible. The last observed workspace version may be null.
 Omit both `request_id` and `limit`. An empty call would list recent requests.
 
 Give each `exec_command`, `write_stdin`, and `apply_patch` operation a unique
@@ -82,6 +83,10 @@ Keep the complete serialized arguments within 64 KiB. Split large edits by file;
 use commands inside the environment for larger operations.
 
 ## Read committed files with inspect_dag
+
+Use this tool only if offered. For clients that require every field, include
+both `nodes` and `cursor`, with `null` for each unused field. Otherwise omit
+unused fields as in the examples below.
 
 Use a known, authorized alias. Staged and working tree edits are invisible.
 The gateway supplies the workspace and grants. If no alias is configured,

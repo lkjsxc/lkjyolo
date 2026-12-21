@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use std::path::Path;
 
 pub const VERSIONS: &[&str] = &["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26"];
-pub const INSTRUCTIONS: &str = "lkjyolo is a remote shell and file API for one persistent Linux workspace, meant for clients that have no shell of their own. An agent that already runs inside this workspace (for example Codex) has no need for it. Commands run as the workspace user with its OS permissions, sudo, Docker, network and existing GitHub login; the server adds no allowlist or approval prompt. Before editing a repository, check its git status and AGENTS.md. Do not restart or reconfigure running services, and do not print or copy credential files, unless the user asked for that. request_id is optional and server-assigned when omitted; it is returned in every result. After a disconnect call get_result with the ID (or resend the same ID and arguments); never repeat an unknown mutation under a new ID. Result fields: status=done means a response was saved, so check exit_code for success; a session_id means the process is still running (continue with write_stdin; list_sessions finds a forgotten one); queued/running means poll get_result; Default commands return separate stdout/stderr, exit_code (null on signal), signal, duration_ms, truncated flags and stdout_ref/stderr_ref byte ranges for read_file; cross-stream interleaving order is not guaranteed. tty=true uses merged terminal output in output/output_ref instead; its signal and total duration are unavailable (null). Processes survive disconnects. Workspace/container restarts lose processes; an external engine restart loses only terminal sessions. Native supervisor loss is an unknown outcome and may leave children alive. For committed files on configured aliases use inspect_dag with its own submission_id and status recovery. Explanation-only requests need no execution.";
+pub const INSTRUCTIONS: &str = "lkjyolo is a remote shell and file API for one persistent Linux workspace, meant for clients that have no shell of their own. An agent that already runs inside this workspace (for example Codex) has no need for it. Commands run as the workspace user with its OS permissions, sudo, Docker, network and existing GitHub login; the server adds no allowlist or approval prompt. Before editing a repository, check its git status and AGENTS.md. Do not restart or reconfigure running services, and do not print or copy credential files, unless the user asked for that. request_id is optional and server-assigned when omitted; it is returned in every result. After a disconnect call get_result with the ID (or resend the same ID and arguments); never repeat an unknown mutation under a new ID. Result fields: status=done means a response was saved, so check exit_code for success; a session_id means the process is still running (continue with write_stdin; list_sessions finds a forgotten one); queued/running means poll get_result; Default commands return separate stdout/stderr, exit_code (null on signal), signal, duration_ms, truncated flags and stdout_ref/stderr_ref byte ranges for read_file; cross-stream interleaving order is not guaranteed. tty=true uses merged terminal output in output/output_ref instead; its signal and total duration are unavailable (null). Processes survive disconnects. Workspace/container restarts lose processes; an external engine restart loses only terminal sessions. Native supervisor loss is an unknown outcome and may leave children alive. Explanation-only requests need no execution.";
 
 fn string(description: &str) -> Value {
     json!({"type":"string","description":description})
@@ -26,86 +26,91 @@ fn tool(
 fn inspection_tool() -> Value {
     let id = json!({"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_.-]{0,119}$"});
     let paths = json!({"type":"string","minLength":1,"maxLength":256,"description":"Relative regular file in the commit, up to 256 UTF-8 bytes."});
-    let deps = json!({"type":"array","maxItems":5,"uniqueItems":true,"items":id});
+    let deps = json!({"type":"array","maxItems":5,"items":id});
     let manifest = json!({"type":"object","additionalProperties":false,
         "required":["op","id","depends_on","repo","revision","paths"],
-        "properties":{"op":{"const":"manifest","type":"string"},"id":id,"depends_on":deps,
+        "properties":{"op":{"enum":["manifest"],"type":"string"},"id":id,"depends_on":deps,
             "repo":id,"revision":{"type":"string","pattern":"^(HEAD|[0-9a-f]{40}|[0-9a-f]{64})$"},
-            "paths":{"type":"array","minItems":1,"maxItems":64,"uniqueItems":true,"items":paths}}});
+            "paths":{"type":"array","minItems":1,"maxItems":64,"items":paths}}});
     let range = json!({"type":"object","additionalProperties":false,"required":["path","offset","length"],
         "properties":{"path":paths,"offset":{"type":"integer","minimum":0,"maximum":4194304},
             "length":{"type":"integer","minimum":1,"maximum":65536}}});
     let bundle = json!({"type":"object","additionalProperties":false,
         "required":["op","id","depends_on","manifest","ranges"],
-        "properties":{"op":{"const":"bundle","type":"string"},"id":id,"depends_on":deps,
+        "properties":{"op":{"enum":["bundle"],"type":"string"},"id":id,"depends_on":deps,
             "manifest":id,"ranges":{"type":"array","minItems":1,"maxItems":16,"items":range}}});
     let mut def = tool(
         "inspect_dag",
-        "Inspect committed regular Git files by configured repository alias. Submit 1-6 read-only nodes with a stable submission_id. A bundle names a direct manifest dependency and reads up to 192 KiB in base64. Use status with the same ID after disconnect and add a returned cursor for one saved result. Cancel stops unfinished reads only. No shell, dirty files or path grants. Unconfigured access returns unavailable.",
+        "Inspect committed regular Git files by configured repository alias. Use a stable submission_id. Submit requires 1-6 read-only nodes. Only status accepts a cursor. Omit unused fields or send all four fields with null for unused ones. Paths and dependency IDs must be unique within each node. A bundle names a direct manifest dependency and reads up to 192 KiB in base64. Use status with the same ID after disconnect and add a returned cursor for one saved result. Cancel stops unfinished reads only. No shell, dirty files or path grants. Unconfigured access returns unavailable.",
         json!({"op":{"type":"string","enum":["submit","status","cancel"]},"submission_id":id,
-            "nodes":{"type":"array","minItems":1,"maxItems":6,"items":{"type":"object","oneOf":[manifest,bundle]}},
-            "cursor":{"type":"string","minLength":36,"maxLength":36}}),
+            "nodes":{"type":["array","null"],"minItems":1,"maxItems":6,"items":{"anyOf":[manifest,bundle]}},
+            "cursor":{"type":["string","null"],"minLength":36,"maxLength":36}}),
         &["op", "submission_id"],
         true,
     );
-    def["inputSchema"]["oneOf"] = json!([
-        {"properties":{"op":{"const":"submit"},"cursor":false},"required":["nodes"]},
-        {"properties":{"op":{"const":"status"},"nodes":false}},
-        {"properties":{"op":{"const":"cancel"},"nodes":false,"cursor":false}}
-    ]);
     def["annotations"]["openWorldHint"] = json!(false);
     def
 }
 
+// The CLI and plugin describe the full build. Gateway discovery and capability
+// checks must agree on the subset available in that deployment.
 pub fn tools() -> Value {
+    tools_for(true)
+}
+
+pub(crate) fn tools_for(inspection: bool) -> Value {
     let id = string(
         "Optional operation ID (letters, digits, . _ -; up to 120). Omit it and the server assigns one and returns it. Set your own only when you may need to recover this call: after a transport failure resend the same ID and arguments, or call get_result with it. Never retry uncertain work under a different ID.",
     );
-    json!([
+    let mut tools = vec![
         tool(
             "exec_command",
             "Run /bin/bash -c (non-login) in a fresh shell. Default tty=false uses native pipes with closed stdin: separate stdout and stderr (cross-stream interleaving order is not guaranteed), real exit_code (null on signal), signal, duration_ms, finished, cancelled/timed_out, and truncated/stdout_truncated/stderr_truncated flags. max_output_tokens is an approximate total byte budget (4 raw bytes/token, half reserved per stream with unused bytes shared). stdout_ref/stderr_ref give raw log paths, offset after displayed bytes, and end_offset for read_file continuation; polls return newly captured bytes, so read refs for omitted bytes. Capture retains the first 1 MiB per stream; *_capture_truncated reports discarded bytes. Invalid UTF-8 includes *_base64 and *_encoding_loss. Waits up to yield_time_ms, then returns session_id while the durable worker continues; list_sessions rediscovers jobs and write_stdin polls/cancels. Optional timeout_ms terminates the process group. For terminal input, REPLs or persistent shell state use tty=true: the pinned engine returns merged output/output_ref, stream_mode=engine_merged, null stdout/stderr/signal/duration_ms and its shell-style exit_code. PTYs may echo input, add CRLF/ANSI and change buffering. workdir defaults to the configured workspace; cd/exports do not persist across execs. Check finished plus exit_code/signal, not status=done. Without request_id, repeating a call starts a new execution. Pass a stable request_id to return the first saved response without re-execution.",
             json!({"request_id":id,"cmd":string("Shell command. Use /bin/bash with tty=true for a persistent interactive shell."),"workdir":string("Absolute working directory. Default: configured workspace root."),"tty":{"type":"boolean","default":false,"description":"Use the PTY engine for terminal input; streams are merged."},"timeout_ms":{"type":"integer","minimum":1,"maximum":604800000,"description":"Optional native command deadline, including background descendants; omitted means no deadline. tty=false only."},"yield_time_ms":integer(1000,10,10000),"max_output_tokens":integer(4096,1,32768)}),
             &["cmd"],
-            false
+            false,
         ),
         tool(
             "write_stdin",
             "Poll new stdout/stderr with empty chars and wait_seconds=0 (default). To wait, pass 15..35 seconds with empty chars. Cancel the command process group with chars=\\u0003 (SIGINT, then SIGKILL after 250 ms if needed). Native pipes share the same transferable max_output_tokens budget as exec_command and have closed stdin; other input requires tty=true and returns merged terminal output. Cross-stream interleaving order is not guaranteed; use stdout_ref/stderr_ref and read_file to recover omitted raw bytes. Every distinct input or poll needs a fresh request_id if you supply one. Native final polls return finished=true, exit_code (null on signal), signal and duration_ms. Native running capacity is freed at exit; engine sessions need a final poll. Not idempotent: input sent twice is delivered twice; pass a stable request_id and a retry returns the first result instead of sending again.",
             json!({"request_id":id,"session_id":string("Session ID returned by exec_command"),"chars":{"type":"string","default":""},"wait_seconds":{"type":"integer","default":0,"enum":std::iter::once(0).chain(15..=35).collect::<Vec<_>>(),"description":"Zero for input or immediate poll. Positive waits require empty chars."},"max_output_tokens":integer(4096,1,32768)}),
             &["session_id"],
-            false
+            false,
         ),
         tool(
             "read_file",
             "Read a UTF-8 file, binary file (base64), directory or saved command log by absolute path. Files return byte offsets and SHA-256 for guarded edits (up to 16 MiB). Directories return up to 500 entries; their offsets count entries.",
             json!({"path":string("Absolute file or directory path"),"offset":integer(0,0,i64::MAX as u64),"limit":integer(32768,1,262144)}),
             &["path"],
-            true
+            true,
         ),
         tool(
             "apply_patch",
             "Create, replace or delete text files with stale-write protection. Read first and supply before_sha256; use absent for a new file, content=null for deletion. Parents must exist. All hashes are preflighted; individual replacements are atomic, but a batch is not a transaction. Symlink targets are rejected. Use exec_command for other file operations. Not idempotent without a request_id: pass a stable request_id and a retry returns the first result instead of applying again (the hash check also rejects a stale re-apply).",
             json!({"request_id":id,"changes":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"object","properties":{"path":string("Absolute file path"),"before_sha256":string("SHA-256 from read_file, or absent"),"content":{"type":["string","null"],"description":"Complete replacement text, or null to delete"}},"required":["path","before_sha256","content"],"additionalProperties":false}}}),
             &["changes"],
-            false
+            false,
         ),
         tool(
             "list_sessions",
             "List sessions started by exec_command: running ones first, then the most recent finished ones. Each item has session_id, the starting command (truncated), workdir, status (running_at_last_observation, exited with exit_code or signal, engine_restarted_or_stopped, unknown) and last request_id. Bounded: default limit 20; when more_available is true pass next_cursor as cursor for the next page. Use status=running to see only live jobs. Use it to find a background job after losing its session_id, then poll with write_stdin (empty chars) or cancel with chars=\\u0003. Statuses are observations, not liveness guarantees.",
             json!({"status":{"type":"string","enum":["all","running","exited","lost"],"default":"all","description":"running = running_at_last_observation or unknown; exited = finished with exit_code or signal; lost = engine_restarted_or_stopped"},"limit":integer(20,1,100),"cursor":string("next_cursor from a previous page")}),
             &[],
-            true
+            true,
         ),
         tool(
             "get_result",
             "Recover a saved operation after disconnect without repeating it. With mode=capabilities, compare the authenticated server contract to an optional expected_fingerprint without running commands or reading history. Omit request_id and limit in that mode. With no arguments, list recent request summaries. queued/running: poll again; unknown: inspect effects before starting any replacement operation.",
             json!({"request_id":string("Previously submitted operation ID"),"limit":integer(20,1,100),"mode":{"type":"string","enum":["capabilities"]},"expected_fingerprint":{"type":"string","pattern":"^[0-9a-f]{64}$","description":"Lowercase SHA-256, only for mode=capabilities."}}),
             &[],
-            true
+            true,
         ),
-        inspection_tool()
-    ])
+    ];
+    // Without inspection state the gateway cannot service any DAG requests.
+    if inspection {
+        tools.push(inspection_tool());
+    }
+    Value::Array(tools)
 }
 
 // Hash the wire constraints, independent of tool order and editorial changes.
@@ -134,8 +139,8 @@ pub fn contract(tools: &Value) -> Value {
     json!({"fingerprint":fingerprint, "inventory":inventory})
 }
 
-pub(crate) fn capabilities(args: &Value, workspace_version: Option<&str>) -> Value {
-    let fingerprint = &contract(&tools())["fingerprint"];
+pub(crate) fn capabilities(args: &Value, workspace_version: Option<&str>, tools: &Value) -> Value {
+    let fingerprint = &contract(tools)["fingerprint"];
     let compatibility = match args.get("expected_fingerprint") {
         None => "unchecked",
         Some(expected) if expected == fingerprint => "match",
@@ -416,9 +421,7 @@ pub fn validate(name: &str, args: &Value) -> Result<()> {
             }
         }
         "inspect_dag" => crate::inspect_tree::dag::Action::validate(args)?,
-        _ => bail!(
-            "Unknown tool: {name}. Available tools: exec_command, write_stdin, list_sessions, read_file, apply_patch, get_result, inspect_dag"
-        ),
+        _ => bail!("Unknown tool: {name}. Use tools/list for available tools."),
     }
     Ok(())
 }
@@ -511,7 +514,7 @@ pub fn call(state: &Path, name: &str, args: Value) -> Result<Value> {
         }
         "read_file" => return files::read(serde_json::from_value(args)?),
         "get_result" if args["mode"] == "capabilities" => {
-            return Ok(capabilities(&args, Some(VERSION)));
+            return Ok(capabilities(&args, Some(VERSION), &tools()));
         }
         "get_result" => {
             let a: ResultArgs = serde_json::from_value(args)?;

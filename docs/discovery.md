@@ -22,7 +22,7 @@ version labels and the client's choice of tool are outside the fingerprint.
 Call `get_result` with this argument object, substituting the observed digest.
 
 ```json
-{"mode":"capabilities","expected_fingerprint":"c93e1f146f23840da2bab03f648f59192464f4497c21867c52e91eab2e5b3dc1"}
+{"mode":"capabilities","expected_fingerprint":"e69a4a92b40af5a2d9a40dca11b3cd7698eea237eb989d1595b7237281c1165a"}
 ```
 
 The authenticated reply contains only `fingerprint`, `server_version`,
@@ -32,13 +32,20 @@ required fields, constraints and versions separately. For example, check for
 `list_sessions`, optional operation IDs and the `write_stdin.wait_seconds` enum.
 A matching package and gateway can still have a filtered host action list.
 
-Gateway 0.4.2 and both plugin 0.6.7 variants describe seven tools. The
-seventh, [`inspect_dag`](inspect-tree.md), includes the submit, status and
-cancel variants and nested manifest and bundle constraints. A match says
-nothing about configured aliases or current grants. An unconfigured gateway
-advertises the schema and returns `unavailable`. Standalone `inspect-tree`
-remains local. Recover DAG work through `inspect_dag` status using the
-original submission ID and optional node cursor.
+The example digest covers the full seven-tool inventory from `lkjyolo tools`
+and both plugin ZIPs. The gateway advertises [`inspect_dag`](inspect-tree.md)
+only when the `inspection` section is configured. Without it, `tools/list`
+and the capability check use the six-tool inventory with fingerprint
+`47e10cb9701e4beb69e04d3cb16d2bb2a2ec1fc709206faebd0435a823314ab1`.
+A mismatch against the full package is then expected. The presence of the
+tool says nothing about a caller's grants. Recover DAG work through
+`inspect_dag` status using the original submission ID and optional node cursor.
+
+When checking a strict client, verify that conversion succeeds for every
+tool and validate example requests against the converted schema. A client
+can silently fall back to non-strict mode or make every field required.
+Test each inspection operation against the gateway as well. It enforces
+operation-specific fields that the discovery schema leaves optional.
 
 A local server uses the running binary's version. Coder authentication still
 runs, but this mode skips workspace lookup, shell, bootstrap and journal.

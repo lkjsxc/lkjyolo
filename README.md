@@ -6,7 +6,7 @@ CLI・worker・インストーラー・プラグインの ZIP 作成・テスト
 
 ```text
 ChatGPT / Codex
-  └─ lkjyolo MCP: exec_command / write_stdin / list_sessions / read_file / apply_patch / get_result
+  └─ lkjyolo MCP: exec_command / write_stdin / list_sessions / read_file / apply_patch / get_result (+ inspect_dag when configured)
        └─ Rust gateway + same-origin Coder OAuth
             └─ Coder (workspace auto-start and transport, hidden from the model)
                  └─ Rust CLI / durable worker / SQLite journal
@@ -23,7 +23,7 @@ ChatGPT / Codex
 - 多量の出力を短く返し、保存上限内の省略ログをストリーム別のバイト範囲で回収する。
 - コマンド許可リスト、作業ディレクトリによるアクセス制限、追加の承認プロンプトを設けない。
 - `sudo -n`、Docker、既存の `gh` ログインなど、ワークスペース利用者に与えられた権限を利用する。
-- 同じ Coder OAuth を使う専用 HTTPS エンドポイントを提供し、モデルには開発用の 7 ツールだけを見せる。
+- 同じ Coder OAuth を使う専用 HTTPS エンドポイントを提供し、モデルには開発用の 6 ツール（inspection 有効時は 7 ツール）だけを見せる。
 
 ## 他の人に使ってもらう
 
@@ -79,7 +79,7 @@ ChatGPT 用の ZIP (`dist/lkjyolo-0.6.7.zip`) は `.app.json` で既存の **lkj
 ChatGPT ではリモート HTTPS の MCP 宣言も Desktop only の判定対象になるため、標準の ZIP から MCP 宣言を除外しています。
 ソースは `plugins/lkjyolo` です。MCP に直接接続するクライアント用の ZIP は `package-plugin --portable` で作成します。
 既存の `lkjyolo MCP` 接続と認証を引き継ぎます。旧 `home-coder` は名前の異なるプラグインなので、
-新しいlkjyoloを有効化して7つのツールを確認してから、旧プラグインと旧 **Home Coder MCP** 接続を削除します。
+新しいlkjyoloを有効化して6つのツール（inspection 有効時は7つ）を確認してから、旧プラグインと旧 **Home Coder MCP** 接続を削除します。
 Coder サーバーとワークスペースは引き続き実行基盤として使用します。
 
 | ツール | 用途 |
@@ -90,7 +90,7 @@ Coder サーバーとワークスペースは引き続き実行基盤として�
 | `apply_patch` | 更新前 SHA-256 を確認した作成・全文置換・削除 |
 | `list_sessions` | 開始済みセッションの一覧（コマンド・作業ディレクトリ・最後に観測した状態）。`session_id` を失った後の再発見用 |
 | `get_result` | 通信断後の結果回収、最近の依頼一覧、ツール定義の照合 |
-| `inspect_dag` | Read committed files by configured alias and retrieve results by `submission_id` |
+| `inspect_dag` | When inspection is enabled, read committed files by configured alias and retrieve results by `submission_id` |
 
 変更操作とポーリングには一意の `request_id` を付けます。返り値は直接読める JSON で、
 Coder の output の中から別の JSON を取り出す必要はありません。

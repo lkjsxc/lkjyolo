@@ -189,3 +189,21 @@ fn descriptor_budget_leaves_headroom_at_maximum_admission() {
     assert!(required_fds(2) > 256);
     assert_eq!(required_fds(MAX_PERMIT_LIMIT), 1024);
 }
+
+#[test]
+fn control_probe_skips_deep_fields_and_requires_objects() {
+    let extra = format!("{}0{}", "[".repeat(256), "]".repeat(256));
+    let status = format!(
+        r#"{{"method":"tools/call","params":{{"name":"inspect_dag","arguments":{{"extra":{extra},"op":"status","submission_id":"s"}}}}}}"#
+    );
+    assert!(serde_json::from_str::<Value>(&status).is_err());
+    assert!(is_control(status.as_bytes()));
+
+    for positional in [
+        r#"["tools/call",{"name":"inspect_dag","arguments":{"op":"status"}}]"#,
+        r#"{"method":"tools/call","params":["inspect_dag",{"op":"status"}]}"#,
+        r#"{"method":"tools/call","params":{"name":"inspect_dag","arguments":["status"]}}"#,
+    ] {
+        assert!(!is_control(positional.as_bytes()), "{positional}");
+    }
+}

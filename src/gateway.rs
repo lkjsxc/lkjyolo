@@ -483,9 +483,22 @@ impl Server {
         }
     }
 
+    fn tools(&self) -> Value {
+        mcp::tools_for(self.inspection.is_some())
+    }
+
     fn call(&self, bearer: &str, identity: &Identity, name: &str, args: Value) -> Result<Value> {
         ensure!(name != "inspect_dag", "Use the gateway inspection service");
         mcp::validate(name, &args)?;
+        if name == "get_result" && args["mode"] == "capabilities" {
+            // Use the same configured inventory as tools/list without workspace
+            // selection, bootstrap, shell or journal access.
+            let version = match &self.backend {
+                Backend::Local { .. } => Some(VERSION.to_owned()),
+                Backend::Coder { .. } => self.versions.recent(identity),
+            };
+            return Ok(mcp::capabilities(&args, version.as_deref(), &self.tools()));
+        }
         match &self.backend {
             Backend::Local { state, .. } => mcp::call(state, name, args),
             Backend::Coder {
@@ -496,14 +509,6 @@ impl Server {
                 cli,
                 ..
             } => {
-                if name == "get_result" && args["mode"] == "capabilities" {
-                    // Authentication already bound this caller to the route. No
-                    // workspace selection, bootstrap, shell or journal access.
-                    return Ok(mcp::capabilities(
-                        &args,
-                        self.versions.recent(identity).as_deref(),
-                    ));
-                }
                 let workspace = match routing {
                     Routing::Single {
                         owner_id,
@@ -1003,7 +1008,7 @@ async fn handle(State(server): State<Arc<Server>>, request: Request) -> Response
         "ping" => json!({}),
         "tools/list" => {
             server.admission.stages.list_tools.fetch_add(1, Relaxed);
-            json!({"resultType":"complete","tools":mcp::tools()})
+            json!({"resultType":"complete","tools":server.tools()})
         }
         "tools/call" => {
             let Some(name) = request["params"]["name"].as_str().map(str::to_owned) else {
@@ -1538,7 +1543,10 @@ mod tests {
                 json!({"mode":"capabilities"}),
             )
             .unwrap();
-        assert_eq!(probe, mcp::capabilities(&json!({}), Some("0.4.1")));
+        assert_eq!(
+            probe,
+            mcp::capabilities(&json!({}), Some("0.4.1"), &server.tools())
+        );
         assert!(
             server
                 .versions

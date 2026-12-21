@@ -32,13 +32,38 @@ impl Grant {
     }
 }
 
+// Strict clients require every advertised property. Distinguish omission from
+// null so only complete four-field requests can use null placeholders.
 #[derive(Deserialize)]
-#[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
+#[serde(deny_unknown_fields)]
+struct Arguments {
+    op: String,
+    submission_id: String,
+    #[serde(default)]
+    nodes: Field<Vec<MapObject<Node>>>,
+    #[serde(default)]
+    cursor: Field<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(from = "Option<T>")]
+enum Field<T> {
+    #[default]
+    Absent,
+    Null,
+    Set(T),
+}
+
+impl<T> From<Option<T>> for Field<T> {
+    fn from(value: Option<T>) -> Self {
+        value.map_or(Self::Null, Self::Set)
+    }
+}
+
 enum Operation {
     Submit(Graph),
     Status {
         submission_id: String,
-        #[serde(default, deserialize_with = "cursor")]
         cursor: Option<String>,
     },
     Cancel {
@@ -46,17 +71,40 @@ enum Operation {
     },
 }
 
-// Omission is allowed, JSON null is not a cursor.
-fn cursor<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<String>, D::Error> {
-    String::deserialize(d).map(Some)
-}
-
 #[derive(Deserialize)]
-pub(crate) struct Action(MapObject<Operation>);
+#[serde(try_from = "MapObject<Arguments>")]
+pub(crate) struct Action(Operation);
+
+impl TryFrom<MapObject<Arguments>> for Action {
+    type Error = &'static str;
+
+    fn try_from(MapObject(args): MapObject<Arguments>) -> std::result::Result<Self, Self::Error> {
+        use Field::{Absent, Null, Set};
+        let submission_id = args.submission_id;
+        Ok(Self(match (args.op.as_str(), args.nodes, args.cursor) {
+            ("submit", Set(nodes), Absent | Null) => Operation::Submit(Graph {
+                submission_id,
+                nodes: nodes.into_iter().map(|n| n.0).collect(),
+            }),
+            ("status", Absent, Absent) | ("status", Null, Null) => Operation::Status {
+                submission_id,
+                cursor: None,
+            },
+            ("status", Absent | Null, Set(cursor)) => Operation::Status {
+                submission_id,
+                cursor: Some(cursor),
+            },
+            ("cancel", Absent, Absent) | ("cancel", Null, Null) => {
+                Operation::Cancel { submission_id }
+            }
+            _ => return Err("Invalid fields for inspection operation"),
+        }))
+    }
+}
 
 impl Action {
     pub(crate) fn validate(args: &Value) -> anyhow::Result<()> {
-        let Action(MapObject(op)) =
+        let Action(op) =
             serde_json::from_value(args.clone()).context("Invalid inspect_dag arguments")?;
         let id = match op {
             Operation::Submit(mut g) => {
@@ -80,7 +128,7 @@ impl Action {
     }
 
     pub(crate) fn control(&self) -> bool {
-        !matches!(self.0.0, Operation::Submit(_))
+        !matches!(self.0, Operation::Submit(_))
     }
 }
 
@@ -162,7 +210,7 @@ impl Service {
         };
         let auth = g.access(owner);
         let state = &self.config.state;
-        match action.0.0 {
+        match action.0 {
             Operation::Submit(graph) => self
                 .inspector
                 .admit(state, &auth, graph, (capacity, self.lifetime.clone()))
