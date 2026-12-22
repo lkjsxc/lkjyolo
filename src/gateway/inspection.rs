@@ -107,16 +107,12 @@ pub(super) fn parse(bytes: &[u8]) -> Option<Action> {
 }
 
 impl Server {
-    fn verify_inspection(&self, bearer: &str, identity: &Identity, workspace: &str) -> Result<()> {
-        if let Backend::Coder {
-            client,
-            upstream,
-            routing,
-            ..
-        } = &self.backend
-        {
+    fn verify_inspection(&self, auth: &Authorized, workspace: &str) -> Result<()> {
+        let identity = &auth.identity;
+        if let Backend::Coder { routing, .. } = &self.backend {
+            let session = auth.coder.as_ref().context("Missing Coder session")?;
             if let Routing::Owned(_) = routing {
-                let selected = owned_workspace(client, upstream, bearer, identity, routing)?;
+                let selected = owned_workspace(session, identity, routing)?;
                 ensure!(workspace == selected, "Inspection workspace mismatch");
             } else if let Routing::Single {
                 workspace: route,
@@ -124,7 +120,7 @@ impl Server {
             } = routing
             {
                 ensure!(identity.id == *owner_id, "Owner mismatch");
-                let body = checked_workspace(client, upstream, bearer, identity, workspace)?;
+                let body = checked_workspace(session, identity, workspace)?;
                 ensure!(
                     body["name"].as_str() == route.split_once('/').map(|(_, name)| name),
                     "Inspection route mismatch"
@@ -136,8 +132,7 @@ impl Server {
 
     pub(super) async fn inspect(
         self: &Arc<Self>,
-        bearer: String,
-        identity: Identity,
+        auth: Authorized,
         action: Action,
         permit: Permit,
     ) -> Value {
@@ -160,14 +155,12 @@ impl Server {
             let _slot = slot;
             let stages = &server.admission.stages;
             stages.dispatch.fetch_add(1, Relaxed);
+            let identity = &auth.identity;
             let service = &server.inspection.as_ref().unwrap().service;
             let Some(workspace) = service.workspace(&identity.id) else {
                 return unavailable();
             };
-            if server
-                .verify_inspection(&bearer, &identity, workspace)
-                .is_err()
-            {
+            if server.verify_inspection(&auth, workspace).is_err() {
                 return unavailable();
             }
             let value = service.call(&identity.id, action, permit);

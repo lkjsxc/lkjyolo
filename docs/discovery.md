@@ -74,6 +74,8 @@ are independent and can change while sampling.
 | auth_ok | Authentication succeeded, including non-tool requests |
 | auth_denied | Missing, malformed or rejected bearer, or denied identity |
 | auth_error | Authentication backend error, including transport timeout |
+| coder_posts | Outgoing Coder MCP HTTP POST attempts, including initialization |
+| coder_429 | Coder HTTP 429 replies across authentication and dispatch |
 | dispatch | Validated tools/call entered its blocking task, including capability checks |
 | receipt_success | Gateway received a successful tool reply, excluding queued, running, error and unknown outcomes |
 
@@ -82,3 +84,18 @@ response can increment both dispatch and receipt_success. Aggregates cannot
 identify a particular request, confirm client delivery, or explain host policy.
 Use `get_result` with the original ID after a lost response. Never repeat an
 uncertain mutation with a fresh ID.
+
+## Coder rate limits
+
+Each incoming request negotiates one upstream MCP session, authenticates
+the caller and then discards that session when the request finishes. With
+owned routing, a successful ordinary call uses six POSTs (initialize,
+initialized, identity, workspace list, ownership check and workspace command).
+An authorized inspection uses five. A capabilities check uses three.
+
+An upstream 429 during authentication increments both `coder_429` and
+`auth_error`. The gateway returns HTTP 429 with cause `coder_rate_limit`
+and a numeric `Retry-After` in seconds (minimum one, fallback 60). No tool
+ran. Wait for that interval before retrying. Later upstream throttles also
+count toward `coder_429` and use the existing tool error path. They leave
+`global_permit_refusals_total` unchanged. The gateway never replays a tool.

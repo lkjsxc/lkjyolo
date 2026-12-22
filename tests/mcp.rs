@@ -375,7 +375,7 @@ fn authenticated_discovery_distinguishes_filtered_and_stale_offers() {
         );
         assert_eq!(
             after["stages"],
-            json!({"auth_ok":6,"auth_denied":1,"auth_error":0,
+            json!({"auth_ok":6,"auth_denied":1,"auth_error":0,"coder_posts":0,"coder_429":0,
             "discovery":1,"list_tools":1,"dispatch":4,"receipt_success":4})
         );
         assert!(!after.to_string().contains(TOKEN));

@@ -160,6 +160,8 @@ struct Stages {
     auth_ok: AtomicU64,
     auth_denied: AtomicU64,
     auth_error: AtomicU64,
+    coder_posts: AtomicU64,
+    coder_429: AtomicU64,
     dispatch: AtomicU64,
     receipt_success: AtomicU64,
 }
@@ -446,7 +448,7 @@ impl Server {
         })
     }
 
-    fn authorized(&self, bearer: &str) -> Result<Option<Identity>> {
+    fn authorized(&self, bearer: String) -> Result<Option<Authorized>> {
         match &self.backend {
             Backend::Local { token, .. } => {
                 let bytes = bearer.as_bytes();
@@ -454,7 +456,10 @@ impl Server {
                 for (i, b) in token.iter().enumerate() {
                     diff |= usize::from(*b ^ bytes.get(i).copied().unwrap_or(0));
                 }
-                Ok((diff == 0).then(|| Identity { id: "local".into() }))
+                Ok((diff == 0).then(|| Authorized {
+                    identity: Identity { id: "local".into() },
+                    coder: None,
+                }))
             }
             Backend::Coder {
                 client,
@@ -462,22 +467,28 @@ impl Server {
                 routing,
                 ..
             } => {
-                let response = match upstream_call(
-                    client,
-                    upstream,
+                let session = CoderSession {
+                    client: client.clone(),
+                    url: upstream.clone(),
                     bearer,
-                    "coder_get_authenticated_user",
-                    json!({}),
-                ) {
-                    Ok(value) => value,
+                    admission: self.admission.clone(),
+                    version: "2025-06-18".into(),
+                    session_id: None,
+                };
+                let (session, response) = match session.authenticate() {
+                    Ok(pair) => pair,
                     Err(e) if e.is::<RejectedCredential>() => return Ok(None),
                     Err(e) => return Err(e),
                 };
-                let body = upstream_body(&response);
                 Ok(if response["isError"] == true {
                     None
                 } else {
-                    routing.identity(&body)
+                    routing
+                        .identity(&upstream_body(&response))
+                        .map(|identity| Authorized {
+                            identity,
+                            coder: Some(session),
+                        })
                 })
             }
         }
@@ -487,7 +498,8 @@ impl Server {
         mcp::tools_for(self.inspection.is_some())
     }
 
-    fn call(&self, bearer: &str, identity: &Identity, name: &str, args: Value) -> Result<Value> {
+    fn call(&self, auth: &Authorized, name: &str, args: Value) -> Result<Value> {
+        let identity = &auth.identity;
         ensure!(name != "inspect_dag", "Use the gateway inspection service");
         mcp::validate(name, &args)?;
         if name == "get_result" && args["mode"] == "capabilities" {
@@ -502,13 +514,12 @@ impl Server {
         match &self.backend {
             Backend::Local { state, .. } => mcp::call(state, name, args),
             Backend::Coder {
-                client,
-                upstream,
                 routing,
                 bootstrap,
                 cli,
                 ..
             } => {
+                let session = auth.coder.as_ref().context("Missing Coder session")?;
                 let workspace = match routing {
                     Routing::Single {
                         owner_id,
@@ -517,9 +528,7 @@ impl Server {
                         ensure!(identity.id == *owner_id, "Owner mismatch");
                         workspace.clone()
                     }
-                    Routing::Owned(_) => {
-                        owned_workspace(client, upstream, bearer, identity, routing)?
-                    }
+                    Routing::Owned(_) => owned_workspace(session, identity, routing)?,
                 };
                 let payload = base64::engine::general_purpose::STANDARD.encode(serde_json::to_vec(
                     &json!({"name":name,"arguments":args,"include_version":true}),
@@ -531,10 +540,7 @@ impl Server {
                     .map(|b| b.prefix(cli))
                     .unwrap_or_default();
                 let command = format!("{prefix}{cli} mcp-call --json-base64 '{payload}'");
-                let response = upstream_call(
-                    client,
-                    upstream,
-                    bearer,
+                let response = session.call(
                     "coder_workspace_bash",
                     json!({"workspace":workspace,"command":command,"timeout_ms":60000}),
                 )?;
@@ -556,20 +562,8 @@ impl Server {
     }
 }
 
-fn checked_workspace(
-    client: &Client,
-    upstream: &str,
-    bearer: &str,
-    identity: &Identity,
-    id: &str,
-) -> Result<Value> {
-    let inspected = upstream_call(
-        client,
-        upstream,
-        bearer,
-        "coder_get_workspace",
-        json!({"workspace_id":id}),
-    )?;
+fn checked_workspace(session: &CoderSession, identity: &Identity, id: &str) -> Result<Value> {
+    let inspected = session.call("coder_get_workspace", json!({"workspace_id":id}))?;
     ensure!(
         inspected["isError"] != true,
         "Could not verify your Coder workspace"
@@ -580,25 +574,17 @@ fn checked_workspace(
 }
 
 fn owned_workspace(
-    client: &Client,
-    upstream: &str,
-    bearer: &str,
+    session: &CoderSession,
     identity: &Identity,
     routing: &Routing,
 ) -> Result<String> {
-    let listed = upstream_call(
-        client,
-        upstream,
-        bearer,
-        "coder_list_workspaces",
-        json!({"owner":"me"}),
-    )?;
+    let listed = session.call("coder_list_workspaces", json!({"owner":"me"}))?;
     ensure!(
         listed["isError"] != true,
         "Could not list your Coder workspaces"
     );
     let id = routing.select(identity, &upstream_body(&listed))?;
-    checked_workspace(client, upstream, bearer, identity, &id)?;
+    checked_workspace(session, identity, &id)?;
     Ok(id)
 }
 
@@ -620,57 +606,105 @@ fn upstream_body(result: &Value) -> Value {
     Value::Null
 }
 
-fn upstream_call(
-    client: &Client,
-    url: &str,
-    bearer: &str,
-    name: &str,
-    arguments: Value,
-) -> Result<Value> {
-    // Legacy Coder deployments require an initialized MCP session. Negotiate
-    // per operation so sessions and credentials cannot cross between callers.
-    let initialize_id = uuid::Uuid::new_v4().to_string();
-    let response=client.post(url).bearer_auth(bearer)
-        .header("MCP-Protocol-Version","2025-06-18").header(header::ACCEPT,"application/json, text/event-stream")
-        .json(&json!({"jsonrpc":"2.0","id":initialize_id,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"lkjyolo","version":VERSION}}})).send()?;
-    let session = response.headers().get("mcp-session-id").cloned();
-    ensure!(
-        session.as_ref().is_none_or(|s| s.as_bytes().len() <= 8192),
-        "Coder returned an oversized session header"
-    );
-    let initialized = decode_upstream_response(response, &initialize_id)?;
-    let version = initialized["protocolVersion"]
-        .as_str()
-        .context("Coder did not negotiate an MCP version")?;
-    ensure!(
-        matches!(
-            version,
-            "2024-11-05" | "2025-03-26" | "2025-06-18" | "2025-11-25"
-        ),
-        "Coder negotiated an unsupported MCP version"
-    );
-    let request = || {
-        let mut request = client
-            .post(url)
-            .bearer_auth(bearer)
-            .header("MCP-Protocol-Version", version)
+// Lives for one inbound request only. Never cache identity or share a
+// negotiated session across requests, even from the same user.
+struct Authorized {
+    identity: Identity,
+    coder: Option<CoderSession>,
+}
+
+struct CoderSession {
+    client: Client,
+    url: String,
+    bearer: String,
+    admission: Arc<Admission>,
+    version: String,
+    session_id: Option<header::HeaderValue>,
+}
+
+#[derive(Debug)]
+struct CoderThrottle(u64);
+
+impl std::fmt::Display for CoderThrottle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Coder upstream returned HTTP 429. Wait {} seconds before retrying.",
+            self.0
+        )
+    }
+}
+impl std::error::Error for CoderThrottle {}
+
+impl CoderSession {
+    fn post(&self, body: Value) -> Result<reqwest::blocking::Response> {
+        let mut request = self
+            .client
+            .post(&self.url)
+            .bearer_auth(&self.bearer)
+            .header("MCP-Protocol-Version", self.version.as_str())
             .header(header::ACCEPT, "application/json, text/event-stream");
-        if let Some(session) = &session {
-            request = request.header("Mcp-Session-Id", session.clone());
+        if let Some(session) = &self.session_id {
+            request = request.header("Mcp-Session-Id", session);
         }
-        request
-    };
-    let response = request()
-        .json(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
-        .send()?;
-    check_upstream_status(&response)?;
+        let stages = &self.admission.stages;
+        stages.coder_posts.fetch_add(1, Relaxed);
+        let response = request.json(&body).send()?;
+        if response.status() == StatusCode::TOO_MANY_REQUESTS {
+            stages.coder_429.fetch_add(1, Relaxed);
+            let delay = response
+                .headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(60)
+                .max(1);
+            return Err(CoderThrottle(delay).into());
+        }
+        check_upstream_status(&response)?;
+        Ok(response)
+    }
+
+    fn authenticate(mut self) -> Result<(Self, Value)> {
+        let id = uuid::Uuid::new_v4().to_string();
+        let response = self.post(json!({
+            "jsonrpc":"2.0","id":id,"method":"initialize",
+            "params":{"protocolVersion":self.version,"capabilities":{},
+                "clientInfo":{"name":"lkjyolo","version":VERSION}}
+        }))?;
+        self.session_id = response.headers().get("mcp-session-id").cloned();
+        ensure!(
+            self.session_id
+                .as_ref()
+                .is_none_or(|s| s.as_bytes().len() <= 8192),
+            "Coder returned an oversized session header"
+        );
+        let initialized = decode_upstream_response(response, &id)?;
+        let version = initialized["protocolVersion"]
+            .as_str()
+            .context("Coder did not negotiate an MCP version")?;
+        ensure!(
+            matches!(
+                version,
+                "2024-11-05" | "2025-03-26" | "2025-06-18" | "2025-11-25"
+            ),
+            "Coder negotiated an unsupported MCP version"
+        );
+        self.version = version.to_owned();
+        self.post(json!({"jsonrpc":"2.0","method":"notifications/initialized"}))?;
+        let response = self.call("coder_get_authenticated_user", json!({}))?;
+        Ok((self, response))
+    }
 
     // Never automatically replay a tool call, even if its session expires.
-    let id = uuid::Uuid::new_v4().to_string();
-    let response = request()
-        .json(&json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":arguments}}))
-        .send()?;
-    decode_upstream_response(response, &id)
+    fn call(&self, name: &str, arguments: Value) -> Result<Value> {
+        let id = uuid::Uuid::new_v4().to_string();
+        let response = self.post(json!({
+            "jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": {"name": name, "arguments": arguments}
+        }))?;
+        decode_upstream_response(response, &id)
+    }
 }
 
 fn check_upstream_status(response: &reqwest::blocking::Response) -> Result<()> {
@@ -687,7 +721,6 @@ fn check_upstream_status(response: &reqwest::blocking::Response) -> Result<()> {
 }
 
 fn decode_upstream_response(response: reqwest::blocking::Response, id: &str) -> Result<Value> {
-    check_upstream_status(&response)?;
     let is_sse = response
         .headers()
         .get(header::CONTENT_TYPE)
@@ -877,13 +910,12 @@ async fn handle(State(server): State<Arc<Server>>, request: Request) -> Response
         Err(refusal) => return refusal.respond(),
     };
     let auth_server = server.clone();
-    let auth_token = bearer.clone();
     let auth = tokio::task::spawn_blocking(move || {
-        let result = auth_server.authorized(&auth_token);
+        let result = auth_server.authorized(bearer);
         let stages = &auth_server.admission.stages;
         match &result {
-            Ok(Some(identity)) => {
-                permit.authenticated(identity);
+            Ok(Some(auth)) => {
+                permit.authenticated(&auth.identity);
                 &stages.auth_ok
             }
             Ok(None) => &stages.auth_denied,
@@ -893,8 +925,8 @@ async fn handle(State(server): State<Arc<Server>>, request: Request) -> Response
         (permit, result)
     })
     .await;
-    let (permit, identity) = match auth {
-        Ok((permit, Ok(Some(identity)))) => (permit, identity),
+    let (permit, authorized) = match auth {
+        Ok((permit, Ok(Some(auth)))) => (permit, auth),
         Ok((_, Ok(None))) => return unauthorized(&server),
         // Do not leak upstream errors or bearer credentials to clients/logs.
         failure => {
@@ -903,6 +935,22 @@ async fn handle(State(server): State<Arc<Server>>, request: Request) -> Response
             match failure {
                 Ok((_, Err(error))) => {
                     eprintln!("lkjyolo: authentication upstream failed: {error:#}");
+                    if let Some(throttle) = error.downcast_ref::<CoderThrottle>() {
+                        let headers = [
+                            (header::RETRY_AFTER, throttle.0.to_string()),
+                            (header::CACHE_CONTROL, "no-store".into()),
+                        ];
+                        let body = json!({
+                            "jsonrpc": "2.0", "id": null,
+                            "error": {
+                                "code": -32029,
+                                "message": "Coder rate limit reached before dispatch",
+                                "data": {"cause":"coder_rate_limit","retry_after_seconds":throttle.0}
+                            }
+                        });
+                        return (StatusCode::TOO_MANY_REQUESTS, headers, axum::Json(body))
+                            .into_response();
+                    }
                 }
                 Err(error) => eprintln!("lkjyolo: authentication task failed: {error}"),
                 _ => unreachable!(),
@@ -1026,7 +1074,7 @@ async fn handle(State(server): State<Arc<Server>>, request: Request) -> Response
                 let Some(action) = inspection::parse(&bytes) else {
                     return error(StatusCode::OK, id, -32602, "Invalid inspection arguments");
                 };
-                mcp::wrapped(server.inspect(bearer, identity, action, permit).await)
+                mcp::wrapped(server.inspect(authorized, action, permit).await)
             } else {
                 // Assign the ID here, before forwarding, so a transport failure
                 // can still name the ID the client must recover with.
@@ -1048,7 +1096,7 @@ async fn handle(State(server): State<Arc<Server>>, request: Request) -> Response
                     // Count here even if the HTTP client drops the response.
                     let stages = &call_server.admission.stages;
                     stages.dispatch.fetch_add(1, Relaxed);
-                    let reply = call_server.call(&bearer, &identity, &name, args)?;
+                    let reply = call_server.call(&authorized, &name, args)?;
                     if reply["isError"] != true
                         && !matches!(
                             reply["status"].as_str(),
@@ -1337,12 +1385,8 @@ mod tests {
         });
     }
 
-    #[test]
-    fn upstream_auth_timeout_never_reaches_dispatch() {
-        use tower::ServiceExt;
-        // The local TCP listener accepts a connection but sends no MCP response.
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let server = Arc::new(Server {
+    fn mock_server(listener: &TcpListener, timeout: Duration) -> Arc<Server> {
+        Arc::new(Server {
             origin: "http://localhost".into(),
             authority: "localhost".into(),
             inspection: None,
@@ -1351,7 +1395,7 @@ mod tests {
             backend: Backend::Coder {
                 client: Client::builder()
                     .no_proxy()
-                    .timeout(Duration::from_millis(150))
+                    .timeout(timeout)
                     .build()
                     .unwrap(),
                 upstream: format!("http://{}", listener.local_addr().unwrap()),
@@ -1362,7 +1406,75 @@ mod tests {
                 bootstrap: None,
                 cli: default_cli(),
             },
+        })
+    }
+
+    #[test]
+    fn upstream_throttle_preserves_numeric_retry_after_without_replaying_or_disclosing_body() {
+        use tower::ServiceExt;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = mock_server(&listener, Duration::from_secs(2));
+        let mock = std::thread::spawn(move || {
+            for delay in ["17", "malformed"] {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut reader = BufReader::new(&mut socket);
+                let mut size = 0;
+                loop {
+                    let mut line = String::new();
+                    assert!(reader.read_line(&mut line).unwrap() > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(v) = line.to_lowercase().strip_prefix("content-length:") {
+                        size = v.trim().parse::<usize>().unwrap();
+                    }
+                }
+                let mut bytes = vec![0; size];
+                reader.read_exact(&mut bytes).unwrap();
+                let rpc: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(rpc["method"], "initialize");
+                write!(socket,"HTTP/1.1 429 Too Many Requests\r\nRetry-After: {delay}\r\nContent-Length: 8\r\nConnection: close\r\n\r\nredacted").unwrap();
+            }
         });
+        let app = router(server.clone());
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            for expected in [17, 60] {
+                let reply = app
+                    .clone()
+                    .oneshot(test_request(TEST_BEARER, "tools/list", json!({})))
+                    .await
+                    .unwrap();
+                assert_eq!(reply.status(), StatusCode::TOO_MANY_REQUESTS);
+                assert_eq!(reply.headers()[header::RETRY_AFTER], expected.to_string());
+                assert_eq!(reply.headers()[header::CACHE_CONTROL], "no-store");
+                let body = response_json(reply).await;
+                assert_eq!(
+                    body["error"]["data"],
+                    json!({"cause":"coder_rate_limit","retry_after_seconds":expected})
+                );
+                assert!(!body.to_string().contains("redacted"));
+                assert!(!body.to_string().contains(TEST_BEARER));
+            }
+            let health = test_health(&app).await;
+            assert_eq!(health["stages"]["coder_posts"], 2);
+            assert_eq!(health["stages"]["coder_429"], 2);
+            assert_eq!(health["stages"]["auth_error"], 2);
+            assert_eq!(health["stages"]["dispatch"], 0);
+            assert_eq!(health["global_permit_refusals_total"], 0);
+            assert_eq!(health["global_permits_in_use"], 0);
+        });
+        mock.join().unwrap();
+    }
+
+    #[test]
+    fn upstream_auth_timeout_never_reaches_dispatch() {
+        use tower::ServiceExt;
+        // The local TCP listener accepts a connection but sends no MCP response.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = mock_server(&listener, Duration::from_millis(150));
         let app = router(server.clone());
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             let response = app
@@ -1388,8 +1500,8 @@ mod tests {
         let args = json!({"request_id":"bridge-test","cmd":"printf '%s' \"$(date)\"; printf '\\n'","workdir":"/tmp"});
         let expected = args.clone();
         let mock = std::thread::spawn(move || {
-            for step in 0..9 {
-                let index = step / 3;
+            // Two independent authentications. Only the first can execute.
+            for (index, step) in [(0, 0), (0, 1), (0, 2), (1, 0), (1, 1), (1, 2), (0, 3)] {
                 let (mut socket, _) = listener.accept().unwrap();
                 socket
                     .set_read_timeout(Some(Duration::from_secs(5)))
@@ -1419,7 +1531,7 @@ mod tests {
                 reader.read_exact(&mut bytes).unwrap();
                 let rpc: Value = serde_json::from_slice(&bytes).unwrap();
                 let session = format!("mcp-session-test-{index}");
-                if step % 3 == 0 {
+                if step == 0 {
                     assert_eq!(rpc["method"], "initialize");
                     assert_eq!(rpc["params"]["protocolVersion"], "2025-06-18");
                     assert!(!headers.to_lowercase().contains("mcp-session-id:"));
@@ -1440,7 +1552,7 @@ mod tests {
                 } else {
                     assert!(headers.contains(&format!("mcp-session-id: {session}")));
                 }
-                if step % 3 == 1 {
+                if step == 1 {
                     assert_eq!(rpc["method"], "notifications/initialized");
                     assert!(rpc.get("id").is_none());
                     write!(
@@ -1451,7 +1563,7 @@ mod tests {
                     continue;
                 }
                 assert_eq!(rpc["method"], "tools/call");
-                let body = if index < 2 {
+                let body = if step == 2 {
                     assert_eq!(rpc["params"]["name"], "coder_get_authenticated_user");
                     json!({"id":if index==0 {"expected-owner"} else {"other-owner"},"status":"active"})
                 } else {
@@ -1503,45 +1615,28 @@ mod tests {
                 cli: default_cli(),
             },
         };
-        let identity = server
-            .authorized("test-bearer-only-for-coder")
+        let auth = server
+            .authorized("test-bearer-only-for-coder".into())
             .unwrap()
             .unwrap();
         assert!(
             server
-                .authorized("test-bearer-only-for-coder")
+                .authorized("test-bearer-only-for-coder".into())
                 .unwrap()
                 .is_none()
         );
         assert!(
             server
-                .call(
-                    "test-bearer-only-for-coder",
-                    &identity,
-                    "coder_delete_workspace",
-                    json!({})
-                )
+                .call(&auth, "coder_delete_workspace", json!({}))
                 .is_err()
         );
-        let result = server
-            .call(
-                "test-bearer-only-for-coder",
-                &identity,
-                "exec_command",
-                args,
-            )
-            .unwrap();
+        let result = server.call(&auth, "exec_command", args).unwrap();
         assert_eq!(result["exit_code"], 7);
         assert_eq!(result["output"], "verbatim result");
         assert!(result.get("_workspace_version").is_none());
         // No mock requests remain. Any workspace command here would fail.
         let probe = server
-            .call(
-                "test-bearer-only-for-coder",
-                &identity,
-                "get_result",
-                json!({"mode":"capabilities"}),
-            )
+            .call(&auth, "get_result", json!({"mode":"capabilities"}))
             .unwrap();
         assert_eq!(
             probe,
@@ -1556,8 +1651,8 @@ mod tests {
                 .is_none()
         );
         for invalid in [Some(json!("path/to/private")), Some(json!("1.2.3.4")), None] {
-            server.versions.observe(&identity, invalid);
-            assert_eq!(server.versions.recent(&identity), None);
+            server.versions.observe(&auth.identity, invalid);
+            assert_eq!(server.versions.recent(&auth.identity), None);
         }
         mock.join().unwrap();
     }
@@ -1571,9 +1666,8 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let mock = std::thread::spawn(move || {
             let mut executions = Vec::new();
-            // Ordinary calls use 33 exchanges. Three inspections each
-            // authenticate, list and verify ownership without a shell call.
-            for _ in 0..60 {
+            // 6 + 6 + 5 (foreign workspace), then 3 inspections at 5 each.
+            for _ in 0..32 {
                 let (mut socket, _) = listener.accept().unwrap();
                 socket
                     .set_read_timeout(Some(Duration::from_secs(5)))
@@ -1682,27 +1776,17 @@ mod tests {
             },
         };
         for (token, expected) in [("alice-credential", ALICE), ("bob-credential", BOB)] {
-            let identity = server.authorized(token).unwrap().unwrap();
+            let auth = server.authorized(token.into()).unwrap().unwrap();
             let result = server
-                .call(
-                    token,
-                    &identity,
-                    "get_result",
-                    json!({"request_id":"same-id"}),
-                )
+                .call(&auth, "get_result", json!({"request_id":"same-id"}))
                 .unwrap();
             assert_eq!(result["output"], expected);
         }
         let token = "foreign-list-credential";
-        let identity = server.authorized(token).unwrap().unwrap();
+        let auth = server.authorized(token.into()).unwrap().unwrap();
         assert!(
             server
-                .call(
-                    token,
-                    &identity,
-                    "get_result",
-                    json!({"request_id":"same-id"})
-                )
+                .call(&auth, "get_result", json!({"request_id":"same-id"}))
                 .unwrap_err()
                 .to_string()
                 .contains("ownership")
@@ -1729,5 +1813,6 @@ mod tests {
             }
         });
         mock.join().unwrap();
+        assert_eq!(server.admission.stages.coder_posts.load(Relaxed), 32);
     }
 }
