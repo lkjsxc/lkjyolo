@@ -481,6 +481,15 @@ impl Server {
                     Err(e) => return Err(e),
                 };
                 Ok(if response["isError"] == true {
+                    // Coder reports its own API failures as tool errors. Only a
+                    // refused credential may tell the client to sign in again.
+                    let text = response["content"][0]["text"].as_str().unwrap_or("");
+                    ensure!(
+                        [401, 403]
+                            .iter()
+                            .any(|c| text.contains(&format!("unexpected status code {c}"))),
+                        "Coder could not look up the authenticated user"
+                    );
                     None
                 } else {
                     routing
@@ -1078,16 +1087,14 @@ async fn handle(State(server): State<Arc<Server>>, request: Request) -> Response
             } else {
                 // Assign the ID here, before forwarding, so a transport failure
                 // can still name the ID the client must recover with.
-                let mut assigned = None;
                 if matches!(
                     name.as_str(),
                     "exec_command" | "write_stdin" | "apply_patch"
-                ) && args.get("request_id").is_none()
+                ) && args["request_id"].is_null()
                 {
-                    let fresh = uuid::Uuid::new_v4().simple().to_string();
-                    args["request_id"] = json!(fresh);
-                    assigned = Some(fresh);
+                    args["request_id"] = json!(uuid::Uuid::new_v4().simple().to_string());
                 }
+                let request_id = args["request_id"].clone();
                 let call_server = server.clone();
                 // Move the permit into the blocking task: client disconnect cannot
                 // release capacity while the upstream call is still in flight.
@@ -1111,10 +1118,10 @@ async fn handle(State(server): State<Arc<Server>>, request: Request) -> Response
                 {
                     Ok(Ok(value)) => mcp::wrapped(value),
                     Ok(Err(e)) => mcp::wrapped(
-                        json!({"isError":true,"request_id":assigned,"error":e.to_string(),"next":"Use get_result with the original request_id after a transport error. Do not repeat uncertain mutations with a new ID."}),
+                        json!({"isError":true,"request_id":request_id,"error":e.to_string(),"next":"Use get_result with the original request_id after a transport error. Do not repeat uncertain mutations with a new ID."}),
                     ),
                     Err(_) => mcp::wrapped(
-                        json!({"isError":true,"error":"Worker unavailable; recover by original request_id"}),
+                        json!({"isError":true,"request_id":request_id,"error":"Worker unavailable; recover by original request_id"}),
                     ),
                 }
             }
@@ -1491,6 +1498,94 @@ mod tests {
             assert_eq!(health["stages"]["receipt_success"], 0);
             assert_eq!(health["global_permits_in_use"], 0);
         });
+    }
+
+    // Answers the handshake, then `user` for the user lookup. A command is read
+    // in full and its connection dropped, so its outcome is unknown.
+    fn mock_coder(listener: TcpListener, posts: usize, user: Value) -> Vec<Value> {
+        let mut commands = Vec::new();
+        for _ in 0..posts {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(&mut socket);
+            let mut size = 0;
+            loop {
+                let mut line = String::new();
+                assert!(reader.read_line(&mut line).unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(v) = line.to_lowercase().strip_prefix("content-length:") {
+                    size = v.trim().parse::<usize>().unwrap();
+                }
+            }
+            let mut bytes = vec![0; size];
+            reader.read_exact(&mut bytes).unwrap();
+            let rpc: Value = serde_json::from_slice(&bytes).unwrap();
+            let result = match rpc["params"]["name"].as_str() {
+                Some("coder_workspace_bash") => {
+                    let command = rpc["params"]["arguments"]["command"].as_str().unwrap();
+                    let payload = base64::engine::general_purpose::STANDARD
+                        .decode(command.split('\'').nth(1).unwrap())
+                        .unwrap();
+                    commands.push(serde_json::from_slice(&payload).unwrap());
+                    continue;
+                }
+                Some(_) => user.clone(),
+                None => json!({"protocolVersion":"2025-06-18"}),
+            };
+            let body = json!({"jsonrpc":"2.0","id":rpc["id"],"result":result}).to_string();
+            write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+        }
+        commands
+    }
+
+    #[test]
+    fn lost_replies_name_the_forwarded_request_id() {
+        use tower::ServiceExt;
+        for supplied in [json!("deploy-1"), Value::Null] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let app = router(mock_server(&listener, Duration::from_secs(5)));
+            let user = json!({"content":[{"type":"text",
+                "text":json!({"id":TEST_ID,"status":"active"}).to_string()}]});
+            let mock = std::thread::spawn(move || mock_coder(listener, 4, user));
+            let request = test_request(
+                TEST_BEARER,
+                "tools/call",
+                json!({"name":"exec_command","arguments":{"cmd":"date >> log","request_id":supplied}}),
+            );
+            let reply = tokio::runtime::Runtime::new()
+                .unwrap()
+                .block_on(async { response_json(app.oneshot(request).await.unwrap()).await });
+            let commands = mock.join().unwrap();
+            assert_eq!(commands.len(), 1);
+            let named = &reply["result"]["structuredContent"]["request_id"];
+            assert!(named.is_string(), "{supplied} {reply}");
+            assert_eq!(*named, commands[0]["arguments"]["request_id"]);
+            assert!(supplied.is_null() || *named == supplied);
+        }
+    }
+
+    #[test]
+    fn failed_user_lookup_is_not_a_rejected_credential() {
+        use tower::ServiceExt;
+        for (code, status) in [
+            (500, StatusCode::BAD_GATEWAY),
+            (401, StatusCode::UNAUTHORIZED),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let app = router(mock_server(&listener, Duration::from_secs(5)));
+            let text =
+                format!("GET http://coder/api/v2/users/me: unexpected status code {code}: failed");
+            let user = json!({"isError":true,"content":[{"type":"text","text":text}]});
+            let mock = std::thread::spawn(move || mock_coder(listener, 3, user));
+            let request = test_request(TEST_BEARER, "tools/list", json!({}));
+            let response = tokio::runtime::Runtime::new()
+                .unwrap()
+                .block_on(app.oneshot(request))
+                .unwrap();
+            mock.join().unwrap();
+            assert_eq!(response.status(), status, "Coder API status {code}");
+        }
     }
 
     #[test]
