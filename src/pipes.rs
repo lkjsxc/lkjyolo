@@ -375,13 +375,14 @@ pub fn run(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     job.started_at = now();
-    *dispatched = true;
     let mut child = Process(
         detached(&mut command)
             .spawn()
             .context("Spawn native command")?,
         true,
     );
+    // A spawn error means bash never ran; only a started child is uncertain.
+    *dispatched = true;
     let start = Instant::now();
     let mut stdout = child.0.stdout.take().context("Missing stdout pipe")?;
     let mut stderr = child.0.stderr.take().context("Missing stderr pipe")?;

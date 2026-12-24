@@ -213,6 +213,90 @@ fn file_reads_ranges_binary_hash_and_directory() {
 }
 
 #[test]
+fn text_pages_do_not_split_characters_or_lose_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ja.txt");
+    let text = format!("a{}", "あ".repeat(12000));
+    fs::write(&path, &text).unwrap();
+    let (mut offset, mut joined) = (0, String::new());
+    loop {
+        let page = mcp::call(
+            dir.path(),
+            "read_file",
+            json!({"path":path,"offset":offset}),
+        )
+        .unwrap();
+        joined.push_str(page["text"].as_str().expect("UTF-8 file returned as text"));
+        offset = page["next_offset"].as_u64().unwrap();
+        if page["eof"] == true {
+            break;
+        }
+    }
+    assert_eq!(joined, text);
+    // A page smaller than one character must still make progress.
+    let page = mcp::call(
+        dir.path(),
+        "read_file",
+        json!({"path":path,"offset":1,"limit":2}),
+    )
+    .unwrap();
+    assert_eq!(page["base64"], "44E=");
+    assert_eq!(page["next_offset"], 3);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn operations_that_never_started_are_errors_not_unknown() {
+    use lkjyolo::{engine::Settings, journal::Journal, runtime};
+    let dir = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    util::write_json(
+        &dir.path().join("settings.json"),
+        &Settings {
+            version: 1,
+            engine: "/no-engine-needed".into(),
+            engine_sha256: String::new(),
+            workspace: dir.path().to_owned(),
+            environment: [("PATH".into(), "/usr/bin:/bin".into())].into(),
+        },
+    )
+    .unwrap();
+    let journal = Journal::new(dir.path()).unwrap();
+    let ok = dir.path().join("ok");
+    let new = |path: &std::path::Path| json!({"path":path,"before_sha256":"absent","content":"x"});
+    // /proc refuses new files and a NUL refuses exec, even when run as root.
+    let refused = new(std::path::Path::new("/proc/self/lkjyolo-new"));
+    for (id, tool, args, status) in [
+        (
+            "patch",
+            "apply_patch",
+            json!({"changes":[refused]}),
+            "error",
+        ),
+        ("exec", "exec_command", json!({"cmd":"true \0"}), "error"),
+        // One applied change keeps the batch uncertain.
+        (
+            "partial",
+            "apply_patch",
+            json!({"changes":[new(&ok),refused]}),
+            "unknown",
+        ),
+    ] {
+        journal.prepare(id, tool, &args).unwrap();
+        runtime::run_worker(dir.path(), id).unwrap();
+        let receipt = journal.get(id).unwrap().receipt().unwrap();
+        assert_eq!(receipt["status"], status, "{receipt}");
+        assert_eq!(
+            receipt["result"]["execution_may_have_started"],
+            status == "unknown"
+        );
+    }
+    assert!(ok.exists());
+}
+
+#[test]
 fn config_json_decodes_coder_backend() {
     let config:Config=serde_json::from_value(json!({"listen":"127.0.0.1:8787","public_origin":"https://coder.example.com","backend":"coder","owner_id":"owner-id","workspace":"owner/workspace"})).unwrap();
     assert!(Server::new(config).is_ok());

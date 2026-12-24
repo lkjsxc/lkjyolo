@@ -71,6 +71,15 @@ pub fn read(args: ReadArgs) -> Result<Value> {
         file.seek(SeekFrom::Start(args.offset))?;
         file.take(args.limit).read_to_end(&mut bytes)?;
     }
+    // A page of text can end inside a character. Leave that character for the
+    // next page instead of returning the whole page as base64.
+    if args.offset.saturating_add(bytes.len() as u64) < size
+        && let Err(e) = std::str::from_utf8(&bytes)
+        && e.error_len().is_none()
+        && e.valid_up_to() > 0
+    {
+        bytes.truncate(e.valid_up_to());
+    }
     let next = args
         .offset
         .checked_add(bytes.len() as u64)
@@ -171,11 +180,18 @@ pub fn apply(state: &Path, value: &Value, dispatched: &mut bool) -> Result<Value
         // unknown, never retries it. Each individual replacement is atomic.
         *dispatched = true;
         if let Some(content) = &c.content {
-            atomic_write(&path, content.as_bytes(), mode)?;
+            if let Err(e) = atomic_write(&path, content.as_bytes(), mode) {
+                // The first target still matches, so nothing was applied.
+                *dispatched = !changed.is_empty() || check(&path, &c.before_sha256).is_err();
+                return Err(e);
+            }
             fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
             changed.push(json!({"path":path,"sha256":sha256(content.as_bytes())}));
         } else {
-            fs::remove_file(&path)?;
+            if let Err(e) = fs::remove_file(&path) {
+                *dispatched = !changed.is_empty() || check(&path, &c.before_sha256).is_err();
+                return Err(e.into());
+            }
             File::open(path.parent().unwrap())?.sync_all()?;
             changed.push(json!({"path":path,"deleted":true}));
         }
