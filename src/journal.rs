@@ -15,6 +15,10 @@ pub const TOOLS: &[&str] = &[
     "apply_patch",
 ];
 pub const TERMINAL: &[&str] = &["done", "error", "unknown"];
+/// A committing writer holds the write lock while its fsync waits for the
+/// filesystem. A shared Btrfs pool stalled commits for 178 s on 2026-12-25;
+/// a 15 s wait turned that into failed calls and requests left queued.
+const WRITE_WAIT: Duration = Duration::from_secs(300);
 
 #[derive(Clone, Debug)]
 pub struct Request {
@@ -87,7 +91,7 @@ impl Journal {
         let _initialization = lock(&state.join("journal.lock"))?;
         let path = state.join("requests.sqlite3");
         let db = Connection::open(&path)?;
-        db.busy_timeout(Duration::from_secs(15))?;
+        db.busy_timeout(WRITE_WAIT)?;
         db.execute_batch(
             "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
             CREATE TABLE IF NOT EXISTS requests (
@@ -194,5 +198,22 @@ impl Journal {
         bail!(
             "Session was not created through this lkjyolo journal. Use its originating client or start a new lkjyolo session."
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn writers_outwait_a_stalled_filesystem_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let wait: i64 = Journal::new(dir.path())
+            .unwrap()
+            .db
+            .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+            .unwrap();
+        assert!(wait >= 240_000, "writers give up after {wait} ms");
     }
 }
