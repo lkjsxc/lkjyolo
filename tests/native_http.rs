@@ -69,6 +69,11 @@ fn duplicate_workers_exit_while_request_lock_is_held() {
     assert!(util::wait_child(&mut owner, 4).unwrap().success());
     assert_eq!(j.get("duplicate-worker").unwrap().receipt().unwrap(), first);
     assert_eq!(fs::read(server._dir.path().join("counter")).unwrap(), b"x");
+    // Every worker has left, and its lock files with it.
+    for dir in ["request-locks", "session-locks"] {
+        let left = fs::read_dir(state.join(dir)).unwrap().count();
+        assert_eq!(left, 0, "{dir}");
+    }
 }
 impl Drop for Server {
     fn drop(&mut self) {

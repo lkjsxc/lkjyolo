@@ -108,6 +108,97 @@ pub fn try_lock(path: &Path) -> Result<Option<File>> {
     }
 }
 
+/// A lock named after one request or session. Its file goes with it, or every
+/// call would leave one behind. Only the holder removes it, and only while it
+/// holds the lock.
+#[derive(Debug)]
+pub struct KeyLock {
+    file: File,
+    path: PathBuf,
+    /// Set to false to leave the file in place on release.
+    pub remove: bool,
+}
+
+impl KeyLock {
+    pub fn wait(path: &Path) -> Result<Self> {
+        loop {
+            let held = Self {
+                file: lock(path)?,
+                path: path.to_owned(),
+                remove: true,
+            };
+            if held.current()? {
+                return Ok(held);
+            }
+        }
+    }
+
+    /// None while another holder has it.
+    pub fn attempt(path: &Path) -> Result<Option<Self>> {
+        loop {
+            let Some(file) = try_lock(path)? else {
+                return Ok(None);
+            };
+            let held = Self {
+                file,
+                path: path.to_owned(),
+                remove: true,
+            };
+            if held.current()? {
+                return Ok(Some(held));
+            }
+        }
+    }
+
+    /// The previous holder may have removed the file between open and flock.
+    /// A lock on a removed file excludes nobody: open the new one instead.
+    fn current(&self) -> Result<bool> {
+        let ours = self.file.metadata()?;
+        match fs::symlink_metadata(&self.path) {
+            Ok(there) => Ok((there.dev(), there.ino()) == (ours.dev(), ours.ino())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+}
+
+impl Drop for KeyLock {
+    fn drop(&mut self) {
+        // The lock is still held here; the descriptor closes afterwards.
+        if self.remove && self.current().unwrap_or(false) {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Remove lock files whose holder was killed, a few per call, so that a large
+/// backlog costs no request much and still shrinks with each one.
+/// `unused` gets the file name without ".lock".
+pub fn sweep_locks(dir: &Path, unused: impl Fn(&str) -> bool) -> Result<()> {
+    const ENTRIES: usize = 4096;
+    const REMOVALS: usize = 64;
+    const AGE: Duration = Duration::from_secs(3600);
+    let mut removed = 0;
+    for entry in fs::read_dir(dir)?.take(ENTRIES) {
+        if removed == REMOVALS {
+            break;
+        }
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(key) = name.to_str().and_then(|n| n.strip_suffix(".lock")) else {
+            continue;
+        };
+        let old = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .is_ok_and(|at| at.elapsed().is_ok_and(|age| age > AGE));
+        if old && unused(key) {
+            removed += usize::from(KeyLock::attempt(&entry.path())?.is_some());
+        }
+    }
+    Ok(())
+}
+
 fn lock_file(path: &Path) -> Result<File> {
     let file = OpenOptions::new()
         .append(true)
@@ -180,4 +271,68 @@ pub fn append_log(path: &Path) -> Result<File> {
         .create(true)
         .mode(0o600)
         .open(path)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+
+    #[test]
+    fn key_locks_exclude_each_other_and_leave_no_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.lock");
+        let (held, turns) = (AtomicBool::new(false), AtomicUsize::new(0));
+        std::thread::scope(|scope| {
+            for n in 0..8 {
+                let (path, held, turns) = (&path, &held, &turns);
+                scope.spawn(move || {
+                    for _ in 0..400 {
+                        let guard = if n % 2 == 0 {
+                            KeyLock::wait(path).unwrap()
+                        } else {
+                            match KeyLock::attempt(path).unwrap() {
+                                Some(guard) => guard,
+                                None => continue,
+                            }
+                        };
+                        assert!(!held.swap(true, SeqCst), "two holders at once");
+                        std::thread::yield_now();
+                        held.store(false, SeqCst);
+                        turns.fetch_add(1, SeqCst);
+                        drop(guard);
+                    }
+                });
+            }
+        });
+        assert!(turns.load(SeqCst) >= 1600);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn sweep_takes_only_old_unused_and_free_locks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(format!("{name}.lock"));
+        // More files that must stay than one call may remove.
+        let waiting: Vec<_> = (0..100).map(|n| format!("queued-{n}")).collect();
+        let named = ["queued", "held", "fresh", "stale"];
+        for name in waiting.iter().map(String::as_str).chain(named) {
+            let file = lock_file(&path(name)).unwrap();
+            if name != "fresh" {
+                file.set_modified(SystemTime::now() - Duration::from_secs(7200))
+                    .unwrap();
+            }
+        }
+        let held = lock(&path("held")).unwrap();
+        sweep_locks(dir.path(), |key| !key.starts_with("queued")).unwrap();
+        assert!(!path("stale").exists());
+        for name in waiting
+            .iter()
+            .map(String::as_str)
+            .chain(["queued", "held", "fresh"])
+        {
+            assert!(path(name).exists(), "{name}");
+        }
+        drop(held);
+    }
 }

@@ -590,7 +590,7 @@ fn deliver(
     }
     let dir = state.join("session-locks");
     private_dir(&dir)?;
-    let _guard = lock(&dir.join(format!("{}.lock", sha256(sid.as_bytes()))))?;
+    let _guard = KeyLock::wait(&dir.join(format!("{}.lock", sha256(sid.as_bytes()))))?;
     job = get(j, sid)?;
     let wait = if chars == "\u{3}" {
         1

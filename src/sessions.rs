@@ -6,13 +6,11 @@ use crate::{
     util::*,
 };
 use anyhow::{Context, Result, ensure};
-use fs2::FileExt;
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashSet},
-    fs::{self, File, OpenOptions},
-    os::unix::fs::OpenOptionsExt,
+    fs,
     path::Path,
 };
 
@@ -28,7 +26,7 @@ struct Session {
 pub struct Delivery {
     pub value: Value,
     // Keep input/collection serialization through the durable receipt commit.
-    _lock: File,
+    _lock: Box<dyn std::any::Any>,
     session: Option<Session>,
     new_origin: Option<(String, String)>,
     consume_pending: bool,
@@ -50,23 +48,14 @@ fn get(journal: &Journal, handle: &str) -> Result<Option<Session>> {
     })).optional()?)
 }
 
-fn session_lock(state: &Path, handle: &str, nonblocking: bool) -> Result<Option<File>> {
+fn session_lock(state: &Path, handle: &str, nonblocking: bool) -> Result<Option<KeyLock>> {
     let dir = state.join("session-locks");
     private_dir(&dir)?;
     let path = dir.join(format!("{}.lock", sha256(handle.as_bytes())));
     if !nonblocking {
-        return Ok(Some(lock(&path)?));
+        return Ok(Some(KeyLock::wait(&path)?));
     }
-    let file = OpenOptions::new()
-        .append(true)
-        .create(true)
-        .mode(0o600)
-        .open(path)?;
-    match file.try_lock_exclusive() {
-        Ok(()) => Ok(Some(file)),
-        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
-        Err(e) => Err(e.into()),
-    }
+    KeyLock::attempt(&path)
 }
 
 fn response(body: Value) -> Value {
@@ -186,7 +175,7 @@ pub fn dispatch(
                 };
                 return Ok(Delivery {
                     value,
-                    _lock: guard,
+                    _lock: Box::new(guard),
                     session,
                     new_origin: None,
                     consume_pending: true,
@@ -205,7 +194,7 @@ pub fn dispatch(
         );
         return Ok(Delivery {
             value,
-            _lock: guard,
+            _lock: Box::new(guard),
             session,
             new_origin: None,
             consume_pending: false,
@@ -259,7 +248,7 @@ pub fn dispatch(
     }
     Ok(Delivery {
         value,
-        _lock: guard,
+        _lock: Box::new(guard),
         session,
         new_origin,
         consume_pending: false,

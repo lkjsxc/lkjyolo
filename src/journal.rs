@@ -138,8 +138,9 @@ impl Journal {
     pub fn running(&self, id: &str) -> Result<()> {
         let pid = std::process::id();
         let fp = fingerprint(pid).context("Cannot identify worker process")?;
-        self.db.execute("UPDATE requests SET status='running',worker_pid=?,worker_fingerprint=?,updated=? WHERE id=?",
+        let claimed = self.db.execute("UPDATE requests SET status='running',worker_pid=?,worker_fingerprint=?,updated=? WHERE id=? AND status='queued'",
             params![pid,fp,now(),id])?;
+        ensure!(claimed == 1, "Another worker already took request {id}");
         Ok(())
     }
 

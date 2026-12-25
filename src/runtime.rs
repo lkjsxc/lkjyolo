@@ -68,15 +68,20 @@ pub fn run_worker(state: &Path, id: &str) -> Result<()> {
     validate_id(id)?;
     let locks = state.join("request-locks");
     private_dir(&locks)?;
-    let Some(_lock) = try_lock(&locks.join(format!("{id}.lock")))? else {
+    let Some(mut lock) = KeyLock::attempt(&locks.join(format!("{id}.lock")))? else {
         return Ok(());
     };
+    // Removing the file can take minutes on a stalled disk. While the request
+    // is still queued, a retry's worker would find the lock taken and give up.
+    lock.remove = false;
     let journal = Journal::new(state)?;
     let row = journal.reconcile(journal.get(id)?)?;
     if row.status != "queued" {
+        lock.remove = true;
         return Ok(());
     }
     journal.running(id)?;
+    lock.remove = true;
     let mut dispatched = false;
     let outcome = (|| -> Result<Response> {
         let arguments: Value = serde_json::from_str(&row.arguments)?;
@@ -106,7 +111,7 @@ pub fn run_worker(state: &Path, id: &str) -> Result<()> {
         )
         .map(Response::Session)
     })();
-    match outcome {
+    let saved = match outcome {
         Ok(Response::Native) => Ok(()),
         Ok(Response::Direct(value)) => journal.finish(id, if value["isError"] == true { "error" } else { "done" }, &value),
         Ok(Response::Session(mut delivery)) => {
@@ -136,7 +141,23 @@ pub fn run_worker(state: &Path, id: &str) -> Result<()> {
             "retry":if dispatched {"Inspect this receipt and side effects; never repeat an uncertain mutation with a new ID."}
                     else {"Resolve the error, then submit a new request ID."}
         })),
+    };
+    // After the receipt, so that no caller waits for it.
+    let _ = sweep(state, &journal);
+    saved
+}
+
+fn sweep(state: &Path, journal: &Journal) -> Result<()> {
+    // A worker that finds its lock taken leaves without running its request.
+    // Never hold the lock of a request that is still to run.
+    sweep_locks(&state.join("request-locks"), |id| {
+        journal.get(id).is_ok_and(|row| row.status != "queued")
+    })?;
+    let sessions = state.join("session-locks");
+    if sessions.is_dir() {
+        sweep_locks(&sessions, |_| true)?;
     }
+    Ok(())
 }
 
 pub fn result_body(result: &Value) -> Value {
@@ -310,4 +331,32 @@ pub fn doctor(state: &Path) -> Result<Value> {
         "permissions":"No command allowlist, path sandbox, approval prompt or execution deadline added by lkjyolo",
         "persistence":"Requests/logs survive reconnection; processes survive client disconnects. Workspace restart loses processes; engine restart loses only engine sessions; native supervisor loss has an unknown outcome"}),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_worker_that_never_claimed_its_request_leaves_the_lock_file() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        // The journal cannot be opened, as when its write lock times out.
+        fs::create_dir(dir.path().join("requests.sqlite3")).unwrap();
+        assert!(run_worker(dir.path(), "retry-me").is_err());
+        assert!(dir.path().join("request-locks/retry-me.lock").exists());
+    }
+
+    #[cfg(target_os = "linux")] // Workers are identified through /proc.
+    #[test]
+    fn a_request_is_claimed_once() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let journal = Journal::new(dir.path()).unwrap();
+        journal
+            .prepare("once", "exec_command", &json!({"cmd":"true"}))
+            .unwrap();
+        journal.running("once").unwrap();
+        assert!(journal.running("once").is_err());
+    }
 }
