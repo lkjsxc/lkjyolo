@@ -24,6 +24,16 @@ fn read_limit() -> u64 {
     32768
 }
 
+/// JSON cannot carry a non-UTF-8 path. Report the name that the caller used,
+/// which came from JSON and still leads to the same file.
+fn shown<'a>(real: &'a Path, requested: &'a Path) -> &'a Path {
+    if real.to_str().is_some() {
+        real
+    } else {
+        requested
+    }
+}
+
 pub fn read(args: ReadArgs) -> Result<Value> {
     ensure!(args.path.is_absolute(), "path must be absolute");
     ensure!(
@@ -32,6 +42,7 @@ pub fn read(args: ReadArgs) -> Result<Value> {
     );
     let path = args.path.canonicalize()?;
     let metadata = fs::metadata(&path)?;
+    let shown = shown(&path, &args.path);
     if metadata.is_dir() {
         let mut entries = Vec::new();
         // Bound each response even for very large directories.
@@ -43,7 +54,7 @@ pub fn read(args: ReadArgs) -> Result<Value> {
         let truncated = entries.len() > 500;
         entries.truncate(500);
         return Ok(
-            json!({"path":path,"kind":"directory","entries":entries,"next_offset":args.offset+entries.len() as u64,"truncated":truncated,"note":"Directory offsets are entry counts; concurrent changes may reorder entries."}),
+            json!({"path":shown,"kind":"directory","entries":entries,"next_offset":args.offset+entries.len() as u64,"truncated":truncated,"note":"Directory offsets are entry counts; concurrent changes may reorder entries."}),
         );
     }
     ensure!(
@@ -84,7 +95,7 @@ pub fn read(args: ReadArgs) -> Result<Value> {
         .offset
         .checked_add(bytes.len() as u64)
         .context("offset overflow")?;
-    let mut value = json!({"path":path,"kind":"file","offset":args.offset,"next_offset":next,"size_bytes":size,"eof":next>=size});
+    let mut value = json!({"path":shown,"kind":"file","offset":args.offset,"next_offset":next,"size_bytes":size,"eof":next>=size});
     match String::from_utf8(bytes) {
         Ok(text) => value["text"] = json!(text),
         Err(error) => {
@@ -179,6 +190,7 @@ pub fn apply(state: &Path, value: &Value, dispatched: &mut bool) -> Result<Value
         // From this point a crash can leave a partial batch: the journal records
         // unknown, never retries it. Each individual replacement is atomic.
         *dispatched = true;
+        let shown = shown(&path, &c.path);
         if let Some(content) = &c.content {
             if let Err(e) = atomic_write(&path, content.as_bytes(), mode) {
                 // The first target still matches, so nothing was applied.
@@ -186,14 +198,14 @@ pub fn apply(state: &Path, value: &Value, dispatched: &mut bool) -> Result<Value
                 return Err(e);
             }
             fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
-            changed.push(json!({"path":path,"sha256":sha256(content.as_bytes())}));
+            changed.push(json!({"path":shown,"sha256":sha256(content.as_bytes())}));
         } else {
             if let Err(e) = fs::remove_file(&path) {
                 *dispatched = !changed.is_empty() || check(&path, &c.before_sha256).is_err();
                 return Err(e.into());
             }
             File::open(path.parent().unwrap())?.sync_all()?;
-            changed.push(json!({"path":path,"deleted":true}));
+            changed.push(json!({"path":shown,"deleted":true}));
         }
     }
     Ok(json!({"changed":changed}))

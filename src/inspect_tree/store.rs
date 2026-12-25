@@ -5,7 +5,7 @@ mod pack;
 #[cfg(test)]
 mod tests;
 use super::{Error::*, MAX_BLOB, Result, valid_oid};
-use dirs::{Dirs, child, regular, text};
+use dirs::{Dirs, child, contents, regular, text};
 use flate2::bufread::ZlibDecoder;
 use ring::digest;
 use rustix::fs::{Mode, OFlags, openat};
@@ -72,7 +72,13 @@ impl Store {
             }
         }
         if let Some(file) = store.file("packed-refs")? {
-            store.packed_refs = text(file, MAX_BLOB)?;
+            // Ref names are bytes. HEAD must be UTF-8, so it can never name
+            // a ref on a line that is not. Skip only those lines.
+            store.packed_refs = contents(file, MAX_BLOB)?
+                .split(|&b| b == b'\n')
+                .filter_map(|line| std::str::from_utf8(line).ok())
+                .collect::<Vec<_>>()
+                .join("\n");
             if store
                 .packed_refs
                 .lines()

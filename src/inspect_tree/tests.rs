@@ -341,6 +341,26 @@ fn pruned_and_redirected_objects_never_fall_back() {
     assert_eq!(r.call(&manifest(&["d/a"]))["code"], "unavailable");
 }
 
+// macOS file systems refuse names that are not UTF-8.
+#[cfg(target_os = "linux")]
+#[test]
+fn unrelated_non_utf8_packed_ref_does_not_block_reads() {
+    use std::os::unix::ffi::OsStrExt;
+    let r = Repo::new("sha1");
+    // Git allows any bytes from 0x80 in branch names, here "é" in Latin-1.
+    let status = Command::new("git")
+        .current_dir(r.dir.path())
+        .arg("branch")
+        .arg(std::ffi::OsStr::from_bytes(b"caf\xe9"))
+        .status()
+        .unwrap();
+    assert!(status.success());
+    r.map(&["d/a"]);
+    r.git(&["pack-refs", "--all"]);
+    let m = r.map(&["d/a"]);
+    assert_eq!(m["commit"], r.git(&["rev-parse", "HEAD"]));
+}
+
 #[test]
 fn packed_ancestors_sha1_and_sha256() {
     for format in ["sha1", "sha256"] {

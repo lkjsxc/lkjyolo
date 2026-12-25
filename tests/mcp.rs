@@ -212,6 +212,39 @@ fn file_reads_ranges_binary_hash_and_directory() {
     assert_eq!(directory["entries"].as_array().unwrap().len(), 1);
 }
 
+// macOS file systems refuse names that are not UTF-8.
+#[cfg(target_os = "linux")]
+#[test]
+fn files_behind_a_link_to_a_non_utf8_directory_are_readable_and_editable() {
+    use std::os::unix::{ffi::OsStrExt, fs::symlink};
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join(std::ffi::OsStr::from_bytes(b"caf\xe9"));
+    let link = dir.path().join("link");
+    std::fs::create_dir(&real).unwrap();
+    symlink(&real, &link).unwrap();
+    let file = link.join("a.txt");
+    let change = |before: String, content: Value| json!({"changes":[{"path":file,"before_sha256":before,"content":content}]});
+    let edit = |value: Value| files::apply(dir.path(), &value, &mut false).unwrap();
+    let read = |path: &std::path::Path| {
+        files::read(files::ReadArgs {
+            path: path.into(),
+            offset: 0,
+            limit: 100,
+        })
+        .unwrap()
+    };
+    let made = edit(change("absent".into(), json!("new")));
+    assert_eq!(made["changed"][0]["path"], json!(file));
+    let page = read(&file);
+    assert_eq!(page["text"], "new");
+    assert_eq!(page["path"], json!(file));
+    assert_eq!(read(&link)["path"], json!(link));
+    let hash = page["sha256"].as_str().unwrap().to_owned();
+    let gone = edit(change(hash, Value::Null));
+    assert_eq!(gone["changed"][0]["path"], json!(file));
+    assert!(!real.join("a.txt").exists());
+}
+
 #[test]
 fn text_pages_do_not_split_characters_or_lose_bytes() {
     let dir = tempfile::tempdir().unwrap();

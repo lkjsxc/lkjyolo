@@ -45,16 +45,20 @@ pub(super) fn regular(file: File) -> Result<File> {
     Ok(file)
 }
 
-pub(super) fn text(file: File, limit: usize) -> Result<String> {
-    let mut text = String::new();
+pub(super) fn contents(file: File, limit: usize) -> Result<Vec<u8>> {
+    let mut data = Vec::new();
     regular(file)?
         .take(limit as u64 + 1)
-        .read_to_string(&mut text)
+        .read_to_end(&mut data)
         .map_err(|_| Unavailable)?;
-    if text.len() > limit {
+    if data.len() > limit {
         return Err(Limit);
     }
-    Ok(text)
+    Ok(data)
+}
+
+pub(super) fn text(file: File, limit: usize) -> Result<String> {
+    String::from_utf8(contents(file, limit)?).map_err(|_| Unavailable)
 }
 
 fn pointer(file: File, prefix: &str) -> Result<PathBuf> {
