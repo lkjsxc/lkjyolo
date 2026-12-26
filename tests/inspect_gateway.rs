@@ -401,9 +401,9 @@ fn heavy_status_polling_during_worker_commits() {
     for n in 2..6 {
         q["nodes"].as_array_mut().unwrap().push(json!({"op":"manifest","id":n.to_string(),"depends_on":[],"repo":"demo","revision":"HEAD","paths":["small"]}));
     }
-    let db = f.db();
     let start = Instant::now();
     let handle = inspector.submit(&f.state, &f.access(), q.to_string().as_bytes());
+    let db = f.db();
     // Admission has committed. Block the next claim or completion directly,
     // without racing a large manifest against the Git read deadline.
     db.execute_batch("BEGIN IMMEDIATE").unwrap();
