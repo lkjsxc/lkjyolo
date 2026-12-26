@@ -132,12 +132,22 @@ impl Action {
     }
 }
 
+struct GatewayLock(File);
+
+impl Drop for GatewayLock {
+    fn drop(&mut self) {
+        // A concurrent fork can keep a duplicate open until exec. Release
+        // the flock when the last gateway or worker reference goes away.
+        let _ = fs2::FileExt::unlock(&self.0);
+    }
+}
+
 pub(crate) struct Service {
     config: InspectionConfig,
     inspector: Inspector,
     // Detached workers retain this lock, so an old process cannot write
     // after a replacement has reconciled its grants.
-    lifetime: Arc<File>,
+    lifetime: Arc<GatewayLock>,
 }
 
 impl Service {
@@ -173,10 +183,10 @@ impl Service {
             }
         }
         crate::util::private_dir(&config.state)?;
-        let lifetime = Arc::new(
+        let lifetime = Arc::new(GatewayLock(
             crate::util::try_lock(&config.state.join("gateway.lock"))?
                 .context("Inspection state already in use")?,
-        );
+        ));
         receipts::reconcile(&config.state, |owner, workspace, aliases, scope| {
             let Some(g) = config.owners.get(owner) else {
                 return false;
@@ -213,7 +223,9 @@ impl Service {
         match action.0 {
             Operation::Submit(graph) => self
                 .inspector
-                .admit(state, &auth, graph, (capacity, self.lifetime.clone()))
+                // Tuple fields drop in order. Release the worker's lock
+                // reference before the gateway reports its permit as free.
+                .admit(state, &auth, graph, (self.lifetime.clone(), capacity))
                 .map(|(page, _)| page)
                 .unwrap_or_else(Error::response),
             Operation::Status {
@@ -223,4 +235,30 @@ impl Service {
             Operation::Cancel { submission_id } => cancel(state, &auth, &submission_id),
         }
     }
+}
+
+#[test]
+fn gateway_lock_tracks_workers_even_with_an_inherited_descriptor() {
+    let dir = crate::inspect_tree::tests::grant_tempdir();
+    let open = || {
+        Service::new(
+            InspectionConfig {
+                state: dir.path().join("inspection"),
+                owners: BTreeMap::new(),
+            },
+            true,
+        )
+    };
+    let service = open().unwrap();
+    // Like a parallel Git process between fork and exec, keep another
+    // descriptor for the same open file description.
+    let inherited = service.lifetime.0.try_clone().unwrap();
+    let worker = service.lifetime.clone();
+    drop(service);
+    assert!(open().is_err());
+    drop(worker);
+    let replacement = open().unwrap();
+    drop(inherited);
+    assert!(open().is_err());
+    drop(replacement);
 }
