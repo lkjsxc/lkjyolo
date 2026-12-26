@@ -396,21 +396,18 @@ fn owner_quota_retention_and_deduplication_tombstones() {
 fn heavy_status_polling_during_worker_commits() {
     let f = Fixture::new();
     let inspector = Inspector::new().unwrap();
-    let mut q = graph("poll", "large");
-    q["nodes"][0]["paths"] = json!(["large", "large2", "large3", "large4"]);
+    let mut q = graph("poll", "payload");
     q.as_object_mut().unwrap().remove("op");
     for n in 2..6 {
         q["nodes"].as_array_mut().unwrap().push(json!({"op":"manifest","id":n.to_string(),"depends_on":[],"repo":"demo","revision":"HEAD","paths":["small"]}));
     }
-    let handle = inspector.submit(&f.state, &f.access(), q.to_string().as_bytes());
-    let read = || dag::status(&f.state, &f.access(), "poll", None);
-    let start = Instant::now();
-    while read()["nodes"][0]["status"] != "running" {
-        assert!(start.elapsed() < Duration::from_secs(5));
-        thread::yield_now();
-    }
     let db = f.db();
+    let start = Instant::now();
+    let handle = inspector.submit(&f.state, &f.access(), q.to_string().as_bytes());
+    // Admission has committed. Block the next claim or completion directly,
+    // without racing a large manifest against the Git read deadline.
     db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let read = || dag::status(&f.state, &f.access(), "poll", None);
     assert_eq!(read()["status"], "running");
     let gate = Barrier::new(9);
     let total = thread::scope(|scope| {
