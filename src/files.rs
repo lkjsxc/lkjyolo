@@ -5,6 +5,7 @@ use anyhow::{Context, Result, ensure};
 use base64::Engine as _;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
@@ -32,6 +33,43 @@ fn shown<'a>(real: &'a Path, requested: &'a Path) -> &'a Path {
     } else {
         requested
     }
+}
+
+const EDITABLE_LIMIT: u64 = 16 * 1024 * 1024;
+
+// Hash and copy from the same stream so a concurrent write between passes
+// cannot give us a page from a different read than its digest.
+fn read_editable(
+    file: impl Read,
+    args: &ReadArgs,
+    size_hint: u64,
+    bytes: &mut Vec<u8>,
+) -> Result<(u64, String)> {
+    const CHUNK: usize = 64 * 1024;
+    let mut reader = file.take(EDITABLE_LIMIT + 1);
+    let mut buf = vec![0; size_hint.clamp(1, CHUNK as u64) as usize];
+    let mut digest = Sha256::new();
+    let mut size = 0;
+    bytes.reserve_exact(args.limit.min(size_hint.saturating_sub(args.offset)) as usize);
+    loop {
+        let count = match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        };
+        let start = args.offset.saturating_sub(size).min(count as u64) as usize;
+        size += count as u64;
+        ensure!(size <= EDITABLE_LIMIT, "File grew during read; retry");
+        let len = (count - start).min(args.limit as usize - bytes.len());
+        bytes.extend_from_slice(&buf[start..start + len]);
+        digest.update(&buf[..count]);
+        // A small metadata length need not mean a small stream.
+        if size > size_hint && buf.len() < CHUNK {
+            buf.resize(CHUNK, 0);
+        }
+    }
+    Ok((size, format!("{:x}", digest.finalize())))
 }
 
 pub fn read(args: ReadArgs) -> Result<Value> {
@@ -65,18 +103,10 @@ pub fn read(args: ReadArgs) -> Result<Value> {
     let mut bytes = Vec::new();
     let mut hash = None;
     let size;
-    if metadata.len() <= 16 * 1024 * 1024 {
-        let mut full = Vec::new();
-        file.take(16 * 1024 * 1024 + 1).read_to_end(&mut full)?;
-        ensure!(
-            full.len() <= 16 * 1024 * 1024,
-            "File grew during read; retry"
-        );
-        size = full.len() as u64;
-        hash = Some(sha256(&full));
-        let start = args.offset.min(size) as usize;
-        let end = start.saturating_add(args.limit as usize).min(full.len());
-        bytes.extend_from_slice(&full[start..end]);
+    if metadata.len() <= EDITABLE_LIMIT {
+        let (actual_size, digest) = read_editable(file, &args, metadata.len(), &mut bytes)?;
+        size = actual_size;
+        hash = Some(digest);
     } else {
         size = metadata.len();
         file.seek(SeekFrom::Start(args.offset))?;
@@ -209,4 +239,64 @@ pub fn apply(state: &Path, value: &Value, dispatched: &mut bool) -> Result<Value
         }
     }
     Ok(json!({"changed":changed}))
+}
+
+#[cfg(test)]
+mod read_tests {
+    use super::*;
+    use std::io;
+
+    struct ShortReads<'a> {
+        data: &'a [u8],
+        interrupted: bool,
+    }
+
+    impl Read for ShortReads<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            assert!(buf.len() <= 65536);
+            if !self.interrupted {
+                self.interrupted = true;
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let n = buf.len().min(1009);
+            self.data.read(&mut buf[..n])
+        }
+    }
+
+    #[test]
+    fn page_crosses_short_reads_and_hash_covers_the_whole_stream() -> Result<()> {
+        let data: Vec<_> = (0..70000).map(|i| (i % 251) as u8).collect();
+        let args = ReadArgs {
+            path: PathBuf::new(),
+            offset: 64000,
+            limit: 4096,
+        };
+        let mut page = Vec::new();
+        let (size, hash) = read_editable(
+            ShortReads {
+                data: &data,
+                interrupted: false,
+            },
+            &args,
+            EDITABLE_LIMIT,
+            &mut page,
+        )?;
+        assert_eq!(size, data.len() as u64);
+        assert_eq!(hash, sha256(&data));
+        assert_eq!(page, data[64000..68096]);
+        Ok(())
+    }
+
+    #[test]
+    fn growth_stops_at_the_first_byte_over_the_cap() {
+        let mut file = io::repeat(0).take(EDITABLE_LIMIT + 2);
+        let args = ReadArgs {
+            path: PathBuf::new(),
+            offset: u64::MAX,
+            limit: 4096,
+        };
+        let err = read_editable(&mut file, &args, 1, &mut Vec::new()).unwrap_err();
+        assert_eq!(err.to_string(), "File grew during read; retry");
+        assert_eq!(file.limit(), 1);
+    }
 }
