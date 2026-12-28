@@ -47,7 +47,14 @@ fn read_editable(
 ) -> Result<(u64, String)> {
     const CHUNK: usize = 64 * 1024;
     let mut reader = file.take(EDITABLE_LIMIT + 1);
-    let mut buf = vec![0; size_hint.clamp(1, CHUNK as u64) as usize];
+    // procfs reports length 0. An integer sysctl gives its value only to the first
+    // read, so that read must have room for all of it.
+    let first = if size_hint == 0 {
+        CHUNK
+    } else {
+        size_hint.min(CHUNK as u64) as usize
+    };
+    let mut buf = vec![0; first];
     let mut digest = Sha256::new();
     let mut size = 0;
     bytes.reserve_exact(args.limit.min(size_hint.saturating_sub(args.offset)) as usize);
@@ -284,6 +291,21 @@ mod read_tests {
         assert_eq!(size, data.len() as u64);
         assert_eq!(hash, sha256(&data));
         assert_eq!(page, data[64000..68096]);
+        Ok(())
+    }
+
+    // procfs reports length 0, and an integer sysctl answers only at position 0.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn integer_sysctl_is_read_whole() -> Result<()> {
+        let path = Path::new("/proc/sys/kernel/pid_max");
+        let value = read(ReadArgs {
+            path: path.to_owned(),
+            offset: 0,
+            limit: 32768,
+        })?;
+        assert_eq!(value["text"], json!(fs::read_to_string(path)?));
+        assert_eq!(value["sha256"], json!(file_sha256(path)?));
         Ok(())
     }
 
