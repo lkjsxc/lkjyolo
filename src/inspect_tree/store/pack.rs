@@ -18,6 +18,18 @@ fn seek(file: &mut impl Seek, pos: u64) -> Result<()> {
     Ok(())
 }
 
+// Git sorts raw IDs in the same order as their fixed-width lowercase hex.
+fn pack_key<'a>(oid: &str, buf: &'a mut [u8; 32]) -> Result<&'a [u8]> {
+    if !valid_oid(oid) {
+        return Err(Unavailable);
+    }
+    let key = &mut buf[..oid.len() / 2];
+    for (i, byte) in key.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&oid[2 * i..2 * i + 2], 16).map_err(|_| Unavailable)?;
+    }
+    Ok(key)
+}
+
 const IDS: u64 = 8 + 256 * 4;
 
 pub(super) struct Index {
@@ -47,19 +59,19 @@ impl Index {
         })
     }
 
-    fn offset(&mut self, oid: &str) -> Result<Option<u64>> {
-        let width = (oid.len() / 2) as u64;
+    fn offset(&mut self, oid: &[u8]) -> Result<Option<u64>> {
+        let width = oid.len() as u64;
         let count = self.count;
         let index = &mut self.file;
         let offsets = IDS + count * (width + 4);
         let (mut lo, mut hi) = (0, count);
         let mut buf = [0; 32];
+        let id = &mut buf[..oid.len()];
         while lo < hi {
             let mid = (lo + hi) / 2;
             seek(index, IDS + mid * width)?;
-            let id = &mut buf[..width as usize];
             index.read_exact(id).map_err(|_| Unavailable)?;
-            match hex(id).as_str().cmp(oid) {
+            match id[..].cmp(oid) {
                 std::cmp::Ordering::Less => lo = mid + 1,
                 std::cmp::Ordering::Greater => hi = mid,
                 std::cmp::Ordering::Equal => {
@@ -130,11 +142,11 @@ impl Store {
         Ok(())
     }
 
-    fn find_pack(&mut self, oid: &str) -> Result<Option<(String, u64)>> {
+    fn find_pack(&mut self, oid: &[u8]) -> Result<Option<(String, u64)>> {
         // Keep descriptors, not whole indexes. A refresh retains surviving
         // descriptors by immutable pack name and drops obsolete ones.
         for i in 0..self.packs.len() {
-            if self.packs[i].0.len() != oid.len() {
+            if self.packs[i].0.len() != 2 * oid.len() {
                 continue;
             }
             self.tick()?;
@@ -143,7 +155,7 @@ impl Store {
             if self.packs[i].1.is_none() {
                 self.packs[i].1 = self
                     .file(&format!("objects/pack/pack-{}.idx", self.packs[i].0))?
-                    .map(|file| Index::open(file, (oid.len() / 2) as u64))
+                    .map(|file| Index::open(file, oid.len() as u64))
                     .transpose()?;
             }
             let (_, Some(index)) = &mut self.packs[i] else {
@@ -162,10 +174,12 @@ impl Store {
     }
 
     pub(super) fn packed(&mut self, oid: &str, limit: usize, depth: u8) -> Result<Object> {
+        let mut buf = [0; 32];
+        let key = pack_key(oid, &mut buf)?;
         loop {
-            if let Some((id, pos)) = self.find_pack(oid)? {
+            if let Some((id, pos)) = self.find_pack(key)? {
                 if let Some(file) = self.open_packs.get(&id).cloned() {
-                    return self.entry(&mut &*file, pos, oid.len() / 2, limit, depth);
+                    return self.entry(&mut &*file, pos, key.len(), limit, depth);
                 }
                 if self.open_packs.len() >= 12 {
                     #[cfg(test)]
@@ -185,7 +199,7 @@ impl Store {
                     }
                     let file = std::sync::Arc::new(file);
                     self.open_packs.insert(id.clone(), file.clone());
-                    let result = self.entry(&mut &*file, pos, oid.len() / 2, limit, depth);
+                    let result = self.entry(&mut &*file, pos, key.len(), limit, depth);
                     self.open_packs.remove(&id);
                     return result;
                 }
@@ -318,4 +332,54 @@ impl Store {
 
 fn decoder(file: &mut impl Read) -> impl Read + '_ {
     ZlibDecoder::new(BufReader::new(file.take(2 * MAX_BLOB as u64)))
+}
+
+#[test]
+fn pack_keys_preserve_width_and_require_lowercase_hex() {
+    let mut buf = [0; 32];
+    for width in [20, 32] {
+        let oid = "009a0fff".repeat(width / 4);
+        assert_eq!(
+            pack_key(&oid, &mut buf).unwrap(),
+            [0, 0x9a, 15, 255].repeat(width / 4)
+        );
+        for bad in [
+            oid.to_uppercase(),
+            oid.replace('a', "g"),
+            oid[1..].to_owned(),
+            format!("{oid}00"),
+        ] {
+            assert!(matches!(pack_key(&bad, &mut buf), Err(Unavailable)));
+        }
+    }
+}
+
+#[test]
+fn index_distinguishes_last_byte_at_both_edges() {
+    use std::io::Write;
+
+    for width in [20, 32] {
+        let mut file = tempfile::tempfile().unwrap();
+        seek(&mut file, IDS).unwrap();
+        let mut key = vec![0; width];
+        for last in [0x09, 0x0a, 0xff] {
+            key[width - 1] = last;
+            file.write_all(&key).unwrap();
+        }
+        file.write_all(&[0; 12]).unwrap(); // CRCs
+        for pos in [12u32, 24, 1 << 31] {
+            file.write_all(&pos.to_be_bytes()).unwrap();
+        }
+        let large = (1u64 << 32) + 12;
+        file.write_all(&large.to_be_bytes()).unwrap();
+        let mut index = Index {
+            file,
+            count: 3,
+            large_offsets: 1,
+        };
+        for (last, expected) in [(0x09, Some(12)), (0xff, Some(large)), (0x0b, None)] {
+            key[width - 1] = last;
+            assert_eq!(index.offset(&key).unwrap(), expected);
+        }
+    }
 }
